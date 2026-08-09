@@ -1,0 +1,18 @@
+{
+  "name": "@mamachi/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./generated": "./generated/typescript/protocol.generated.ts"
+  },
+  "scripts": {
+    "bindings:generate": "bun scripts/generate-bindings.ts",
+    "bindings:check": "bun scripts/generate-bindings.ts --check"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "json-schema-to-ts": "^3.1.1"
+  }
+}
