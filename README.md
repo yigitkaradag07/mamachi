@@ -282,3 +282,5 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 [MIT](LICENSE). Third-party notices for components redistributed inside the
 macOS bundle are in `apps/macos/Resources/THIRD_PARTY_NOTICES.txt`.
+
+Multi-repository support, task groups, and the sanctioned extension lanes are planned in [`docs/multi-agent-multi-repo-plan.md`](docs/multi-agent-multi-repo-plan.md).
