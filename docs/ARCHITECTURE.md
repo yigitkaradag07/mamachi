@@ -224,11 +224,16 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
+**One mutating job per lane.** A lane is a repository (`laneIdForRepository`),
+so two agents can never share a working copy — `WorkspaceGuard` fingerprints a
+whole tree and would attribute one agent's edits to the other. `activeTaskIds`
+maps lane → task; `#submit` emits `task.started` only when that lane is free
+*and* fewer lanes are busy than `RuntimeSettings.maxConcurrentAgents` (default
+**1**, which reproduces the original single-job behavior exactly). Handoff stays
+atomic — `#finishTask` and `#cancel` emit the next eligible task's
 `task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+tick, no race window. A paused task keeps its lane reserved until it resumes or
+is cancelled.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive
@@ -372,7 +377,8 @@ returning `tier ∈ {automatic, visual_approval, reject}`:
 | 1 | `rm -rf /`, `mkfs`/`diskutil eraseDisk`, fork bomb | **reject** / `unsupported` |
 | 2 | credential access: `*_API_KEY`, `MAMACHI_TOKEN`, `AWS_*`, `GITHUB_TOKEN`, `.env`, `.ssh/`, `id_rsa`, `security find-*-password`, bare `env`/`printenv`/`export` | **reject** / `credential_access` |
 | 3 | purchase / checkout / `stripe payment` | approval / `purchase` |
-| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `git push` | approval / `external_publication` |
+| 3.5 | `gh pr merge`, `gh repo delete`, `git push` to `main`/`master`/`release`/`production`, any force-push | **reject** / `external_publication` |
+| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `git push` (feature branch), `gh pr create\|edit\|ready` | approval / `external_publication` |
 | 5 | `vercel\|netlify\|fly\|railway\|firebase deploy`, `kubectl apply`, `terraform apply` | approval / `deployment` |
 | 6 | `git reset --hard`, `clean`, `restore`, `checkout --`, `switch`, `branch -D`, `rebase`, `commit`, `push`, `tag -d` | approval / `destructive_git` |
 | 7 | `rm`, `shred`, `dd`, `chmod -R`, output redirection | approval / `destructive_filesystem` |
@@ -401,6 +407,9 @@ Each tool call becomes one row classified as:
 - **`file_change`** — `changedFiles` non-empty, either observed by
   `WorkspaceGuard` or, for declared mutators (`edit`, `write`, `ast_edit`,
   applying `lsp` actions), extracted from the tool input
+- **`pull_request`** — successful output containing a GitHub/GitLab pull or
+  merge request URL. Deliberately *not* a verification: opening a pull request
+  can never satisfy the completion gate's "verified after the last change".
 - **`verification`** — `bash` whose command matches standalone
   `test|tests|typecheck|check|build|lint|verify`, or `pytest`, `swift test`,
   `cargo test`, `go test`, `bun test`, `npm test`, `tsc`
@@ -581,8 +590,8 @@ deliberate, narrow escalation.
 
 Pure contract plus constants; it imports neither bridge. Start here.
 
-- `voiceEngines = ["realtime", "cascade"]` — `parseRuntimeSettings` derives its
-  validation from this
+- `voiceEngines = ["realtime", "cascade", "grok"]` — `parseRuntimeSettings`
+  derives its validation from this
 - `interface VoiceBridge` — 12 members the daemon drives: `connect`,
   `disconnect`, `appendAudio`, `setEngaged`, `interrupt`, `setResponseMode`,
   `sendText`, `captureContext`, `discardContext`, `handleTaskEvents`,
@@ -606,18 +615,27 @@ TTS.
 duplex PCM, server VAD, `create_response: false` so the bridge drives generation
 itself.
 
+**`grok`** is the same class pointed at `wss://api.x.ai/v1/realtime` with
+`providerKey: "xai"`, `model: grok-voice-latest`, and `transcriptionModel: null`.
+xAI's Voice Agent speaks the OpenAI Realtime protocol — same PCM 24 kHz duplex
+contract, same `session.update` / `input_audio_buffer.append` /
+`conversation.item.truncate` — so a separate bridge would have been a thousand
+duplicated lines for a different hostname. The two documented divergences are
+handled: `conversation.item.input_audio_transcription.updated` is accepted
+alongside `.delta`, and the OpenAI-only transcription model is omitted.
+
 Both construct the canonical toolkit once with `createVoiceToolkit`; provider
 transport, audio/history behavior, and conversion between provider function
 calls and `VoiceToolkit.execute` stay inside each bridge.
 
 ### 6.3 The tool surface (`voice-toolkit.ts`)
 
-25 tools, exposed identically by both engines and pinned by cross-engine parity
+26 tools, exposed identically by both engines and pinned by cross-engine parity
 tests.
 
 | Tool | Mutates controller state |
 |---|---|
-| `wait_for_user`, `get_workspace`, `list_coding_profiles`, `get_task_status`, `get_group_status`, `get_task_artifact`, `ask_coder`, `set_overlay`, `look_at_screen`, `mute_mamachi` | no |
+| `wait_for_user`, `get_workspace`, `list_agents`, `list_coding_profiles`, `get_task_status`, `get_group_status`, `get_task_artifact`, `ask_coder`, `set_overlay`, `look_at_screen`, `mute_mamachi` | no |
 | `capture_editor_context`, `capture_screen_context` | creates artifacts |
 | `submit_task`, `submit_multi_repo_task`, `answer_task_question`, `propose_task_change`, `control_task`, `manage_queue`, `resolve_confirmation`, `remember_fact`, `forget_fact`, `inspect_workspace`, `research_web` | **yes** |
 | `control_computer`, `resolve_computer_control` | mutates the Mac, not the controller |

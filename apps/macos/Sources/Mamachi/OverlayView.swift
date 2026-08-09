@@ -216,6 +216,7 @@ struct OverlayView: View {
         TaskDrawerView(
             workspace: model.workspace,
             activeTask: model.activeTask,
+            activeTasks: model.activeTasks,
             tasks: model.tasks,
             queue: model.queue,
             pendingContexts: model.pendingContexts,

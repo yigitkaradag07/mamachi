@@ -63,9 +63,17 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Dispatch without context-switching.** Describe a change out loud while
   reviewing something else. The task is queued against a pinned repository with
   an immutable identity; you keep your editor focus.
-- **Queue depth.** One mutating job runs at a time, globally, by design. Extra
-  requests stack up in a queue you can reorder by voice. Substantive coding work
-  automatically jumps ahead of queued research and lookup tasks.
+- **Queue depth.** One mutating job runs at a time *per repository*, by design —
+  a repository is a lane, and two agents in one working copy would defeat the
+  workspace guard. Extra requests stack up in a queue you can reorder by voice.
+  Substantive coding work automatically jumps ahead of queued research and
+  lookup tasks.
+- **Several repositories at once, if you ask for it.** Register as many as you
+  like; any of them is a legal task target and the focused one is only a
+  default. `Settings → Parallel work` raises how many run concurrently, up to
+  four. It ships at **one**, which behaves exactly like the single-job model.
+  One request can also fan out across repositories as a task group, reported as
+  an aggregate that never claims more than its slowest repository has done.
 - **Status without trace-reading.** "How's it going" returns phase, changed
   files, verification state, and evidence — derived from the event log, not from
   the model's memory of what it said earlier.
@@ -78,10 +86,13 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Delegated lookups.** `inspect_workspace` and `research_web` spawn read-only
   fast tasks so "what does this module do" doesn't consume the mutating slot.
 
-What we deliberately do *not* use it for: unattended work. Mamachi never
-switches branches, publishes, deploys, or opens a PR unless the accepted task
-explicitly authorizes that exact effect. Commits likewise require an explicit
-task constraint; ordinary work edits the working tree and stops.
+What we deliberately do *not* use it for: unattended work. Ordinary work edits
+the working tree, verifies, and stops. Committing, branching, pushing, and
+opening a pull request happen only when the accepted task specification lists
+that exact effect, and the push itself still raises an approval card bound to
+its exact arguments. Merging a pull request, deleting a repository, pushing to
+`main`/`master`/`release`/`production`, and force-pushing are refused outright —
+not offered as approvals. Those are yours to do after reading the diff.
 
 ---
 
@@ -100,9 +111,10 @@ Near-term direction, roughly in order:
    see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 Explicit non-goals: Windows/Linux clients, cloud workspaces, hosted accounts or
-billing, multiple simultaneous mutating jobs, automatic branches/commits/PRs,
-always-on background recording, and active reviewer agents that steer the coder
-behind your back.
+billing, two agents in one working copy, *automatic* branches/commits/PRs (they
+require an explicit task effect and an approval card), merging pull requests or
+pushing to a trunk branch, always-on background recording, and active reviewer
+agents that steer the coder behind your back.
 
 ---
 
@@ -198,6 +210,23 @@ MAMACHI_NOTARY_PROFILE="mamachi-notary" \
   bun run macos:release
 ```
 
+### Working in several repositories
+
+Add repositories under **Settings → Repositories**, or point the daemon at them
+at boot:
+
+```bash
+MAMACHI_WORKSPACES=/Users/me/api:/Users/me/web bun run daemon
+```
+
+Every registered repository can receive tasks; the focused one is only the
+default for requests that do not name one. Repositories you add deliberately
+are remembered; one adopted from a focused editor window is not. A repository
+with unfinished work cannot be deregistered.
+
+**Settings → Parallel work** sets how many repositories are coded at once
+(1–4, default 1). A repository never runs two jobs at once whatever this is.
+
 ### First run
 
 Onboarding walks through microphone, notifications, Accessibility, VS Code,
@@ -219,9 +248,11 @@ Settings detects it and links straight to the relevant System Settings pane.
 
 1. You speak. The voice model collects intent — it never dispatches from
    hypotheticals or side conversation.
-2. `submit_task` creates a durable task pinned to a repository identity and
-   returns immediately. The coding agent starts independently; the voice model
-   stays free to talk.
+2. `submit_task` creates a durable task pinned to a repository identity —
+   any registered repository, not only the focused one — and returns
+   immediately. The coding agent starts independently; the voice model stays
+   free to talk. `submit_multi_repo_task` fans one objective out across several
+   repositories under a shared group id.
 3. Every tool the agent runs passes through a risk policy *before* it executes.
    Routine work proceeds; destructive, publishing, deploying, purchasing, or
    out-of-repository effects raise a visual approval card; credential access and

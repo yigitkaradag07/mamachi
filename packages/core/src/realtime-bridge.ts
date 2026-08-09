@@ -1,6 +1,7 @@
 import WebSocket, { type RawData } from "ws";
 import type { DomainEvent } from "@mamachi/protocol";
 import type { CapturedContext } from "./artifact-store.ts";
+import { repositoryLabelForTask } from "./voice-bridge.ts";
 import type {
   PlaybackCursor,
   VoiceConnectKeys,
@@ -24,6 +25,13 @@ interface RealtimeBridgeOptions extends VoiceHostCallbacks {
   model?: string;
   voice?: string;
   endpoint?: string;
+  /// Which connect key this instance consumes. Both providers speak the same
+  /// protocol but authenticate with different credentials.
+  providerKey?: "openai" | "xai";
+  /// Input-transcription model. `null` omits the block entirely, which is what
+  /// a provider that speaks the Realtime protocol but has no OpenAI
+  /// transcription model needs.
+  transcriptionModel?: string | null;
   initialBriefs?: readonly VoiceBrief[];
   onBriefQueued?: (brief: VoiceBrief) => void;
   onBriefDelivered?: (taskIds: readonly string[]) => void;
@@ -51,6 +59,8 @@ export class RealtimeBridge implements VoiceBridge {
   readonly #model: string;
   readonly #voice: string;
   readonly #endpoint: string;
+  readonly #transcriptionModel: string | null;
+  readonly #providerKey: "openai" | "xai";
   readonly #reconnectDelaysMs: readonly number[];
   readonly #responseTimeoutMs: number;
   readonly #cancellationTimeoutMs: number;
@@ -85,6 +95,10 @@ export class RealtimeBridge implements VoiceBridge {
     this.#model = options.model ?? "gpt-realtime-2.1";
     this.#voice = options.voice ?? "marin";
     this.#endpoint = options.endpoint ?? "wss://api.openai.com/v1/realtime";
+    this.#providerKey = options.providerKey ?? "openai";
+    this.#transcriptionModel = options.transcriptionModel === undefined
+      ? "gpt-4o-mini-transcribe"
+      : options.transcriptionModel;
     this.#reconnectDelaysMs = options.reconnectDelaysMs?.length
       ? options.reconnectDelaysMs
       : [250, 1_000, 2_000, 5_000];
@@ -141,9 +155,16 @@ export class RealtimeBridge implements VoiceBridge {
   }
 
   async connect(keys: VoiceConnectKeys = {}): Promise<void> {
-    if (keys.openaiApiKey) this.#apiKey = keys.openaiApiKey;
+    const providedKey = this.#providerKey === "xai" ? keys.xaiApiKey : keys.openaiApiKey;
+    if (providedKey) this.#apiKey = providedKey;
     this.#cancelReconnect();
-    if (!this.#apiKey) throw new Error("OpenAI Realtime requires an API key");
+    if (!this.#apiKey) {
+      throw new Error(
+        this.#providerKey === "xai"
+          ? "Grok Voice requires an xAI API key"
+          : "OpenAI Realtime requires an API key",
+      );
+    }
     if (this.#socket?.readyState === WebSocket.OPEN) return;
     if (this.#socket) await this.disconnect();
 
@@ -538,7 +559,16 @@ export class RealtimeBridge implements VoiceBridge {
       notificationKind === "attention" ? "Coder needs your attention" :
       notificationKind === "failure" ? "Coding task failed" :
       "Coding task finished";
-    const summary = detail.trim().slice(0, 1_200);
+    // With several agents running, an unattributed "finished" cannot be acted
+    // on. Attribution is derived from controller state at queue time, never
+    // from what the model remembers.
+    const repository = repositoryLabelForTask(
+      this.#options.getSnapshot(),
+      event.taskId,
+      this.#options.getAvailableWorkspaces?.() ?? [this.#options.getWorkspace()],
+    );
+    const detailText = detail.trim().slice(0, 1_200);
+    const summary = repository ? `[${repository}] ${detailText}` : detailText;
     return {
       taskId: event.taskId,
       kind,
@@ -626,10 +656,14 @@ export class RealtimeBridge implements VoiceBridge {
         audio: {
           input: {
             format: { type: "audio/pcm", rate: 24_000 },
-            transcription: {
-              model: "gpt-4o-mini-transcribe",
-              prompt: "The user speaks English or Turkish. Ignore music, streams, and background speech.",
-            },
+            ...(this.#transcriptionModel
+              ? {
+                  transcription: {
+                    model: this.#transcriptionModel,
+                    prompt: "The user speaks English or Turkish. Ignore music, streams, and background speech.",
+                  },
+                }
+              : {}),
             noise_reduction: { type: "near_field" },
             turn_detection: {
               type: "server_vad",
@@ -691,7 +725,11 @@ export class RealtimeBridge implements VoiceBridge {
       this.#options.emit("voice.state", { state: "thinking" });
       this.#responseAwaitingTranscription = true;
       this.#requestResponse();
-    } else if (type === "conversation.item.input_audio_transcription.delta") {
+    } else if (
+      type === "conversation.item.input_audio_transcription.delta" ||
+      // xAI's Realtime-compatible endpoint emits `.updated` for this event.
+      type === "conversation.item.input_audio_transcription.updated"
+    ) {
       if (this.#engaged && typeof event["delta"] === "string") {
         this.#options.emit("voice.transcript.user_delta", { text: event["delta"] });
       }

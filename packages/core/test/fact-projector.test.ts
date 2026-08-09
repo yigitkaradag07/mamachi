@@ -142,6 +142,7 @@ function groupedTask(overrides: Partial<TaskRecord>): TaskRecord {
   return {
     id: "task",
     repositoryId: repository,
+    laneId: repository,
     state: "running",
     spec: {
       repositoryId: repository,
@@ -167,7 +168,7 @@ function groupedTask(overrides: Partial<TaskRecord>): TaskRecord {
 }
 
 function groupSnapshot(tasks: TaskRecord[]): ControllerSnapshot {
-  return { seq: 1, activeTaskId: null, queue: [], tasks, runs: [], confirmations: [], questions: [] };
+  return { seq: 1, activeTaskId: null, activeTasks: [], queue: [], tasks, runs: [], confirmations: [], questions: [] };
 }
 
 describe("FactProjector multi-repository groups", () => {

@@ -465,3 +465,32 @@ test("IPC accepts editor state and context from a registered non-focused workspa
     }
   }
 });
+
+test("IPC scopes memory deletion to the owning registered repository", async () => {
+  const focused = mkdtempSync(join(tmpdir(), "mamachi-ipc-memory-focused-"));
+  const secondary = mkdtempSync(join(tmpdir(), "mamachi-ipc-memory-secondary-"));
+  const dropped = mkdtempSync(join(tmpdir(), "mamachi-ipc-memory-dropped-"));
+  const server = new MamachiIpcServer({
+    token: "memory-scope-token",
+    port: 0,
+    initialWorkspace: focused,
+    initialWorkspaces: [secondary],
+  });
+  try {
+    const secondaryMemory = server.rememberFact("project", realpathSync(secondary), "Deploys on Fridays");
+    const strangerMemory = server.rememberFact("project", realpathSync(dropped), "Belongs to nobody registered");
+    const globalMemory = server.rememberFact("global", null, "Prefers tabs");
+
+    // A fact about a registered repository is forgettable even while another
+    // repository has focus.
+    expect(server.forgetFact(secondaryMemory.id)).toBe(true);
+    // A fact owned by a repository that is not registered is refused.
+    expect(server.forgetFact(strangerMemory.id)).toBe(false);
+    expect(server.forgetFact(globalMemory.id)).toBe(true);
+  } finally {
+    server.close();
+    for (const directory of [focused, secondary, dropped]) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});

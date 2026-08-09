@@ -18,7 +18,7 @@ export type VerificationState = "not_required" | "pending" | "passed" | "failed"
 
 export interface FactActivity {
   artifactId: string;
-  kind: "tool_result" | "file_change" | "verification";
+  kind: "tool_result" | "file_change" | "verification" | "pull_request";
   summary: string;
   successful: boolean;
   at: string;
@@ -32,6 +32,9 @@ export interface TaskFacts {
   implementationState: ImplementationState;
   verificationState: VerificationState;
   changedFiles: string[];
+  /// Pull request URLs this run actually opened, read from evidence rather
+  /// than from anything the model said.
+  pullRequests: string[];
   verificationSummaries: string[];
   recentActivity: FactActivity[];
   evidenceIds: string[];
@@ -48,6 +51,7 @@ export interface GroupMemberFacts {
   progress: number;
   verificationState: VerificationState;
   changedFiles: number;
+  pullRequests: string[];
   currentStep: string;
 }
 
@@ -64,6 +68,8 @@ export interface GroupFacts {
   progress: number;
   verificationState: VerificationState;
   changedFiles: number;
+  /// One entry per repository that actually opened a pull request.
+  pullRequests: Array<{ repositoryId: string; url: string }>;
   completed: number;
   failed: number;
   cancelled: number;
@@ -133,6 +139,7 @@ export class FactProjector {
           progress: facts.progress,
           verificationState: facts.verificationState,
           changedFiles: facts.changedFiles.length,
+          pullRequests: facts.pullRequests,
           currentStep: facts.currentStep,
         };
       });
@@ -169,6 +176,9 @@ export class FactProjector {
         ),
         verificationState,
         changedFiles: memberFacts.reduce((total, member) => total + member.changedFiles, 0),
+        pullRequests: memberFacts.flatMap((member) =>
+          member.pullRequests.map((url) => ({ repositoryId: member.repositoryId, url })),
+        ),
         completed: memberFacts.filter((member) => member.state === "completed").length,
         failed: memberFacts.filter((member) => member.state === "failed").length,
         cancelled: memberFacts.filter((member) => member.state === "cancelled").length,
@@ -236,6 +246,13 @@ export class FactProjector {
       implementationState,
       verificationState,
       changedFiles,
+      pullRequests: successful
+        .filter((artifact) => artifact.kind === "pull_request")
+        .flatMap((artifact) => {
+          const url = artifact.payload["pullRequestUrl"];
+          return typeof url === "string" ? [url] : [];
+        })
+        .filter((url, index, urls) => urls.indexOf(url) === index),
       verificationSummaries: verificationAfterChange.slice(-5).map((artifact) => artifact.summary),
       recentActivity: evidence.slice(-8).map((artifact) => ({
         artifactId: artifact.id,

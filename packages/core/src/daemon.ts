@@ -18,6 +18,7 @@ import {
 import { MacComputerController } from "./computer-control.ts";
 import { OmpObserverBackend, PassiveObserver } from "./observer.ts";
 import { VoiceBriefStore } from "./voice-brief-store.ts";
+import { defaultGrokVoiceModel, grokRealtimeEndpoint } from "./voice-bridge.ts";
 import { resolveEncryptionKey } from "./encryption-key.ts";
 
 const token = process.env["MAMACHI_TOKEN"] ?? Bun.randomUUIDv7();
@@ -61,6 +62,7 @@ const codingProviderKeys = {
 };
 const realtimeDevelopmentApiKey = codingProviderKeys.openai;
 const elevenLabsDevelopmentApiKey = process.env["MAMACHI_ELEVENLABS_API_KEY"] ?? null;
+const xaiDevelopmentApiKey = process.env["MAMACHI_XAI_API_KEY"] ?? null;
 const authStorage = await discoverAuthStorage();
 for (const [provider, apiKey] of Object.entries(codingProviderKeys)) {
   if (apiKey) authStorage.setRuntimeApiKey(provider, apiKey);
@@ -73,10 +75,12 @@ delete process.env["ANTHROPIC_API_KEY"];
 delete process.env["OPENAI_API_KEY"];
 delete process.env["GEMINI_API_KEY"];
 delete process.env["MAMACHI_ELEVENLABS_API_KEY"];
+delete process.env["MAMACHI_XAI_API_KEY"];
 const briefStore = new VoiceBriefStore(databasePath, encryptionKey);
 
 let runner: CodingRunner | null = null;
 let realtime: RealtimeBridge | null = null;
+let grok: RealtimeBridge | null = null;
 let cascade: CascadeBridge | null = null;
 let observer: PassiveObserver | null = null;
 let observerBackend: OmpObserverBackend | null = null;
@@ -97,7 +101,11 @@ const computerController = new MacComputerController({
 // hooks. Both bridges exist for the whole daemon lifetime; only the active
 // one holds provider sockets.
 function activeVoice(): RealtimeBridge | CascadeBridge | null {
-  return runtimeSettings.voiceEngine === "cascade" ? cascade : realtime;
+  switch (runtimeSettings.voiceEngine) {
+    case "cascade": return cascade;
+    case "grok": return grok;
+    default: return realtime;
+  }
 }
 
 // Daemon stderr is invisible in the bundled app but captured when running
@@ -109,14 +117,24 @@ function voiceLog(at: string, detail: Record<string, unknown> = {}): void {
 
 let audioChunksForwarded = 0;
 
-async function activeVoiceConnect(keys: { apiKey?: string; elevenLabsApiKey?: string }): Promise<void> {
-  voiceLog("connect", { hasOpenAiKey: !!keys.apiKey, hasElevenLabsKey: !!keys.elevenLabsApiKey });
+async function activeVoiceConnect(
+  keys: { apiKey?: string; elevenLabsApiKey?: string; xaiApiKey?: string },
+): Promise<void> {
+  voiceLog("connect", {
+    hasOpenAiKey: !!keys.apiKey,
+    hasElevenLabsKey: !!keys.elevenLabsApiKey,
+    hasXaiKey: !!keys.xaiApiKey,
+  });
   try {
     if (runtimeSettings.voiceEngine === "cascade") {
       await cascade?.connect({
         ...(keys.apiKey ? { openaiApiKey: keys.apiKey } : {}),
         ...(keys.elevenLabsApiKey ? { elevenLabsApiKey: keys.elevenLabsApiKey } : {}),
       });
+      return;
+    }
+    if (runtimeSettings.voiceEngine === "grok") {
+      await grok?.connect(keys.xaiApiKey ? { xaiApiKey: keys.xaiApiKey } : {});
       return;
     }
     await realtime?.connect(keys.apiKey ? { openaiApiKey: keys.apiKey } : {});
@@ -192,7 +210,11 @@ const daemon = new MamachiIpcServer({
       if (previous.voiceEngine !== settings.voiceEngine) {
         // Retire the outgoing engine's provider session; conversation state
         // stays in-process so switching back resumes cleanly.
-        const retiring = previous.voiceEngine === "cascade" ? cascade : realtime;
+        const retiring = previous.voiceEngine === "cascade"
+          ? cascade
+          : previous.voiceEngine === "grok"
+            ? grok
+            : realtime;
         void retiring?.disconnect();
       }
       if (
@@ -227,10 +249,27 @@ const voiceCallbacks = {
   getComputerConfirmationMode: () => runtimeSettings.computerConfirmationMode,
   getSnapshot: () => daemon.snapshot(),
   getTaskFacts: (taskId: string) => daemon.taskFacts(taskId),
+  getAgents: () => {
+    const snapshot = daemon.snapshot();
+    return snapshot.activeTasks.flatMap(({ laneId, taskId }) => {
+      const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
+      if (!task) return [];
+      return [{
+        laneId,
+        repositoryId: task.repositoryId,
+        taskId,
+        backend: task.codingSession?.backend ?? null,
+        state: task.state,
+        objective: task.spec.objective,
+        phase: daemon.taskFacts(taskId)?.phase ?? null,
+      }];
+    });
+  },
   getGroupFacts: (groupId: string) => daemon.groupFacts(groupId),
   getTaskArtifact: (taskId: string, artifactId: string) => daemon.getTaskArtifact(taskId, artifactId),
   executeCommand: (command: unknown) => daemon.executeCommand(command),
-  captureEditorContext: (kinds: readonly ContextKind[]) => daemon.captureEditorContext(kinds),
+  captureEditorContext: (kinds: readonly ContextKind[], repositoryId?: string) =>
+    daemon.captureEditorContext(kinds, repositoryId),
   askCoder: async (taskId: string, question: string) => (runner ? runner.askCoder(taskId, question) : false),
   steerCoder: async (taskId: string, clarification: string) => (runner ? runner.steer(taskId, clarification) : false),
   followUpCoder: async (taskId: string, addition: string) => (runner ? runner.followUp(taskId, addition) : false),
@@ -239,13 +278,29 @@ const voiceCallbacks = {
   forgetFact: (memoryId: string) => daemon.forgetFact(memoryId),
   controlComputer: (request: ComputerControlRequest) => computerController.control(request),
   emit: (type: string, payload: unknown) => daemon.emit(type, payload),
-  captureScreenContext: async (path: string, summary: string) =>
-    daemon.captureScreenshotContext(path, summary),
+  captureScreenContext: async (path: string, summary: string, repositoryId?: string) =>
+    daemon.captureScreenshotContext(path, summary, repositoryId),
 };
 
 realtime = new RealtimeBridge({
   ...(realtimeDevelopmentApiKey ? { apiKey: realtimeDevelopmentApiKey } : {}),
   ...voiceCallbacks,
+  initialBriefs: briefStore.pending(),
+  onBriefQueued: (brief) => briefStore.save(brief),
+  onBriefDelivered: (taskIds) => briefStore.markDelivered(taskIds),
+  emitAudio: (pcm) => daemon.emitAudio(pcm),
+  initiallyEngaged: false,
+});
+
+grok = new RealtimeBridge({
+  ...voiceCallbacks,
+  ...(xaiDevelopmentApiKey ? { apiKey: xaiDevelopmentApiKey } : {}),
+  providerKey: "xai",
+  endpoint: grokRealtimeEndpoint,
+  model: process.env["MAMACHI_GROK_VOICE_MODEL"] ?? defaultGrokVoiceModel,
+  // xAI has no OpenAI transcription model; omitting the block leaves its own
+  // built-in transcription in charge.
+  transcriptionModel: null,
   initialBriefs: briefStore.pending(),
   onBriefQueued: (brief) => briefStore.save(brief),
   onBriefDelivered: (taskIds) => briefStore.markDelivered(taskIds),
@@ -336,6 +391,7 @@ async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
   await realtime?.disconnect();
+  await grok?.disconnect();
   await cascade?.disconnect();
   cascade?.dispose();
   await runner?.dispose();

@@ -28,6 +28,7 @@ function createTask(repositoryId: string, overrides: Partial<TaskRecord> = {}): 
   return {
     id,
     repositoryId,
+    laneId: repositoryId,
     state: "running",
     spec: {
       repositoryId,

@@ -25,11 +25,46 @@ enum CodingProvider: String, CaseIterable, Identifiable {
     }
 }
 
+/// In-memory stand-in used while tests run. The real Keychain is off limits
+/// there: an ad-hoc-signed rebuild changes the code hash, so macOS re-prompts
+/// for access to `com.mamachi.app`, and that prompt is modal — it hangs
+/// `swift test` until somebody clicks it, which is not a thing CI can do.
+private final class EphemeralKeychain: @unchecked Sendable {
+    static let shared = EphemeralKeychain()
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+
+    func load(_ account: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return items[account]
+    }
+
+    func save(_ data: Data, account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        items[account] = data
+    }
+
+    func delete(_ account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        items.removeValue(forKey: account)
+    }
+}
+
 struct KeychainStore {
+    /// True while an XCTest bundle is loaded. Deliberately detected rather
+    /// than injected: `AppModel()` reads credentials in its initializer, so
+    /// every test that builds one would otherwise need a seam threaded
+    /// through it.
+    private static let isTesting = NSClassFromString("XCTestCase") != nil
+
     private let service = "com.mamachi.app"
     private let realtimeAccount = "openai-realtime-api-key"
     private let legacyRealtimeAccount = "openai-api-key"
     private let elevenLabsAccount = "elevenlabs-api-key"
+    private let xaiAccount = "xai-api-key"
     private let encryptionAccount = "application-encryption-key-v1"
 
     func loadAPIKey() throws -> String? {
@@ -57,6 +92,18 @@ struct KeychainStore {
 
     func deleteElevenLabsKey() throws {
         try delete(account: elevenLabsAccount)
+    }
+
+    func loadXAIKey() throws -> String? {
+        try loadString(account: xaiAccount)
+    }
+
+    func saveXAIKey(_ key: String) throws {
+        try save(Data(key.utf8), account: xaiAccount)
+    }
+
+    func deleteXAIKey() throws {
+        try delete(account: xaiAccount)
     }
 
     func loadCodingCredential(for provider: CodingProvider) throws -> String? {
@@ -105,6 +152,7 @@ struct KeychainStore {
     }
 
     private func loadData(account: String) throws -> Data? {
+        if Self.isTesting { return EphemeralKeychain.shared.load(account) }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -121,6 +169,10 @@ struct KeychainStore {
     }
 
     private func save(_ data: Data, account: String) throws {
+        if Self.isTesting {
+            EphemeralKeychain.shared.save(data, account: account)
+            return
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -139,6 +191,10 @@ struct KeychainStore {
     }
 
     private func delete(account: String) throws {
+        if Self.isTesting {
+            EphemeralKeychain.shared.delete(account)
+            return
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

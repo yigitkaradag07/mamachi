@@ -42,6 +42,13 @@ export interface SpecHistoryEntry {
 export interface TaskRecord {
   id: string;
   repositoryId: string;
+  /// The execution lane this task runs in. One lane runs one mutating job at
+  /// a time; lanes run in parallel. Derived from the repository, because
+  /// `WorkspaceGuard` fingerprints a whole tree and cannot safely carry two
+  /// writers in one working copy. Kept as its own field so a future scheme
+  /// (git worktrees, say) can give one repository several lanes without a
+  /// protocol change.
+  laneId: string;
   state: TaskState;
   spec: TaskSpec;
   revision: number;
@@ -97,7 +104,8 @@ export interface ConfirmationRecord {
 
 export interface ControllerState {
   seq: number;
-  activeTaskId: string | null;
+  /// laneId → the task holding that lane. Replaces the single global slot.
+  activeTaskIds: Map<string, string>;
   queue: string[];
   tasks: Map<string, TaskRecord>;
   runs: Map<string, RunRecord>;
@@ -107,7 +115,11 @@ export interface ControllerState {
 
 export interface ControllerSnapshot {
   seq: number;
+  /// The most recently started active task. Retained so clients written
+  /// against the single-slot model keep working; `activeTasks` is the
+  /// complete picture.
   activeTaskId: string | null;
+  activeTasks: Array<{ laneId: string; taskId: string }>;
   queue: string[];
   tasks: TaskRecord[];
   runs: RunRecord[];
@@ -118,13 +130,24 @@ export interface ControllerSnapshot {
 export function createEmptyState(): ControllerState {
   return {
     seq: 0,
-    activeTaskId: null,
+    activeTaskIds: new Map(),
     queue: [],
     tasks: new Map(),
     runs: new Map(),
     confirmations: new Map(),
     questions: new Map(),
   };
+}
+
+/// Lane identity. Today one repository is one lane, which is what makes
+/// "two agents never share a working copy" true by construction rather than
+/// by a check somebody can forget.
+export function laneIdForRepository(repositoryId: string): string {
+  return repositoryId;
+}
+
+function releaseLane(state: ControllerState, task: TaskRecord): void {
+  if (state.activeTaskIds.get(task.laneId) === task.id) state.activeTaskIds.delete(task.laneId);
 }
 
 function requiredTask(state: ControllerState, taskId: string): TaskRecord {
@@ -173,6 +196,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       state.tasks.set(taskId, {
         id: taskId,
         repositoryId: event.payload.spec.repositoryId,
+        laneId: laneIdForRepository(event.payload.spec.repositoryId),
         state: "queued",
         spec: event.payload.spec,
         revision: event.payload.revision,
@@ -210,8 +234,13 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       const taskId = requireTaskId(event);
       const task = requiredTask(state, taskId);
       const runId = event.payload.runId;
-      if (state.activeTaskId && state.activeTaskId !== taskId) {
-        throw new Error(`Cannot start ${taskId}; ${state.activeTaskId} owns the active slot`);
+      // A run may name its lane; older events do not, and fall back to the
+      // task's own lane.
+      const laneId = event.payload.laneId ?? task.laneId;
+      task.laneId = laneId;
+      const laneHolder = state.activeTaskIds.get(laneId);
+      if (laneHolder && laneHolder !== taskId) {
+        throw new Error(`Cannot start ${taskId}; ${laneHolder} owns lane ${laneId}`);
       }
       if (state.runs.has(runId)) throw new Error(`Run ${runId} already exists`);
       removeFromQueue(state, taskId);
@@ -228,7 +257,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
         startedAt: event.at,
         endedAt: null,
       });
-      state.activeTaskId = taskId;
+      state.activeTaskIds.set(laneId, taskId);
       break;
     }
     case "task.pauseRequested": {
@@ -350,7 +379,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.summary;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "task.failed": {
@@ -365,7 +394,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.error;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "task.cancelled": {
@@ -382,7 +411,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.reason;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "run.interrupted": {
@@ -468,7 +497,8 @@ export function replayEvents(events: readonly DomainEvent[]): ControllerState {
 export function snapshotState(state: ControllerState): ControllerSnapshot {
   return {
     seq: state.seq,
-    activeTaskId: state.activeTaskId,
+    activeTaskId: [...state.activeTaskIds.values()].at(-1) ?? null,
+    activeTasks: [...state.activeTaskIds].map(([laneId, taskId]) => ({ laneId, taskId })),
     queue: [...state.queue],
     tasks: [...state.tasks.values()].map((task) => structuredClone(task)),
     runs: [...state.runs.values()].map((run) => structuredClone(run)),
@@ -487,13 +517,25 @@ export function assertStateInvariants(state: ControllerState): void {
     if (task.state !== "queued") throw new Error(`Queue contains non-queued task ${taskId}`);
   }
 
-  if (state.activeTaskId) {
-    const task = state.tasks.get(state.activeTaskId);
-    if (!task) throw new Error(`Active slot references missing task ${state.activeTaskId}`);
+  const activeTaskIds = new Set<string>();
+  const activeRepositories = new Set<string>();
+  for (const [laneId, taskId] of state.activeTaskIds) {
+    const task = state.tasks.get(taskId);
+    if (!task) throw new Error(`Lane ${laneId} references missing task ${taskId}`);
+    if (task.laneId !== laneId) throw new Error(`Task ${task.id} is held by lane ${laneId} but belongs to ${task.laneId}`);
     if (!(["running", "pause_requested", "paused", "awaiting_user"] as TaskState[]).includes(task.state)) {
       throw new Error(`Active task ${task.id} has invalid state ${task.state}`);
     }
     if (queued.has(task.id)) throw new Error(`Active task ${task.id} is also queued`);
+    if (activeTaskIds.has(task.id)) throw new Error(`Task ${task.id} holds more than one lane`);
+    activeTaskIds.add(task.id);
+    // Two lanes in one working copy would let two agents fingerprint and
+    // overwrite the same tree. Lane identity makes this unreachable today;
+    // the check keeps it unreachable if lane identity ever changes.
+    if (activeRepositories.has(task.repositoryId)) {
+      throw new Error(`Repository ${task.repositoryId} is active in more than one lane`);
+    }
+    activeRepositories.add(task.repositoryId);
   }
 
   for (const task of state.tasks.values()) {

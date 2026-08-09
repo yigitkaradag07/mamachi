@@ -14,7 +14,7 @@ import {
   type ObserverInterpretation,
   type ObserverInterpretationInput,
 } from "./artifact-store.ts";
-import { parseRuntimeSettings, type RuntimeSettings } from "./model-router.ts";
+import { defaultRuntimeSettings, parseRuntimeSettings, type RuntimeSettings } from "./model-router.ts";
 import { FactProjector, type FactSnapshot, type GroupFacts, type TaskFacts } from "./fact-projector.ts";
 import type { EditorDocumentState, WorkspaceConflict } from "./workspace-guard.ts";
 import type { RealtimePlaybackCursor } from "./realtime-bridge.ts";
@@ -70,7 +70,7 @@ export interface DaemonHooks {
   onContextRemoved?: (id: string) => void;
   onEditorState?: (state: EditorDocumentState) => void;
   onSettingsUpdate?: (settings: RuntimeSettings) => void;
-  onVoiceConnect?: (keys: { apiKey?: string; elevenLabsApiKey?: string }) => void | Promise<void>;
+  onVoiceConnect?: (keys: { apiKey?: string; elevenLabsApiKey?: string; xaiApiKey?: string }) => void | Promise<void>;
   onVoiceDisconnect?: () => void | Promise<void>;
   onVoiceEngagement?: (engaged: boolean, playback: RealtimePlaybackCursor | null) => void;
   onVoiceInterrupt?: (playback: RealtimePlaybackCursor | null) => void;
@@ -178,6 +178,9 @@ export class MamachiIpcServer {
   /// it. Populated from `workspace.focus` and `editor.state`.
   readonly #clientWorkspaces = new Map<string, string>();
   readonly #screenshotDirectory: string | null;
+  /// Mirrors the lane limit from `settings.update` so the controller reads a
+  /// live value instead of one frozen at construction.
+  #maxConcurrentAgents = defaultRuntimeSettings.maxConcurrentAgents;
 
   constructor(options: IpcServerOptions) {
     this.#token = options.token;
@@ -200,6 +203,7 @@ export class MamachiIpcServer {
     this.#controller = new TaskController(this.#store, {
       validateEvidence: (taskId, runId, evidenceIds) =>
         this.#artifacts.validateCompletion(taskId, runId, evidenceIds),
+      maxConcurrentAgents: () => this.#maxConcurrentAgents,
     });
 
     this.#server = Bun.serve<ClientData>({
@@ -324,11 +328,18 @@ export class MamachiIpcServer {
     return this.#memories.remember(scope, projectId, fact);
   }
 
-  /// Project-scoped memories are only forgettable from their own repository.
-  /// With several registered, `repositoryId` names which one; omitting it
-  /// keeps the single-workspace behavior of scoping to the focused one.
+  /// Project-scoped memories stay owned by their own repository. Naming a
+  /// `repositoryId` scopes the delete to it; omitting it lets a memory be
+  /// forgotten from whichever *registered* repository owns it, so a fact about
+  /// one repository is not undeletable merely because another has focus. A
+  /// memory owned by a repository that is no longer registered is refused.
   forgetFact(memoryId: string, repositoryId?: string): boolean {
-    return this.#memories.forget(memoryId, repositoryId === undefined ? this.workspace : this.#requireWorkspace(repositoryId));
+    if (repositoryId !== undefined) {
+      return this.#memories.forget(memoryId, this.#requireWorkspace(repositoryId));
+    }
+    const owner = this.#memories.get(memoryId)?.projectId ?? null;
+    if (owner !== null && !this.#workspaces.has(owner)) return false;
+    return this.#memories.forget(memoryId, owner ?? this.workspace);
   }
 
   async captureEditorContext(
@@ -696,12 +707,13 @@ export class MamachiIpcServer {
       }
       case "settings.update": {
         const settings = parseRuntimeSettings(request.payload);
+        this.#maxConcurrentAgents = settings.maxConcurrentAgents;
         this.#hooks.onSettingsUpdate?.(settings);
         this.emit("settings.updated", settings);
         return settings;
       }
       case "voice.connect": {
-        if (!isObject(request.payload) || !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey"])) {
+        if (!isObject(request.payload) || !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey", "xaiApiKey"])) {
           throw new Error("voice.connect payload is invalid");
         }
         const apiKey = request.payload["apiKey"];
@@ -715,9 +727,14 @@ export class MamachiIpcServer {
         ) {
           throw new Error("voice.connect elevenLabsApiKey must be a non-empty string");
         }
+        const xaiApiKey = request.payload["xaiApiKey"];
+        if (xaiApiKey !== undefined && (typeof xaiApiKey !== "string" || xaiApiKey.length === 0)) {
+          throw new Error("voice.connect xaiApiKey must be a non-empty string");
+        }
         await this.#hooks.onVoiceConnect?.({
           ...(typeof apiKey === "string" ? { apiKey } : {}),
           ...(typeof elevenLabsApiKey === "string" ? { elevenLabsApiKey } : {}),
+          ...(typeof xaiApiKey === "string" ? { xaiApiKey } : {}),
         });
         return { connected: true };
       }

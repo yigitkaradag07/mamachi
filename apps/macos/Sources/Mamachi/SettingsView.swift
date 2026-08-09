@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject var diagnostics: DiagnosticsService
     @State private var apiKey = ""
     @State private var elevenLabsKey = ""
+    @State private var xaiKey = ""
     @State private var codingProvider: CodingProvider = .anthropic
     @State private var codingCredential = ""
     @State private var primaryModel: String
@@ -69,6 +70,7 @@ struct SettingsView: View {
                 Text(model.voiceEngine.detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if model.voiceEngine != .grok {
                 SecureField(model.hasAPIKey ? "Key stored in Keychain" : "OpenAI API key", text: $apiKey)
                     .textContentType(.password)
                 HStack {
@@ -84,6 +86,37 @@ struct SettingsView: View {
                     Text(model.hasAPIKey ? "Stored in macOS Keychain" : "Required")
                         .font(.caption)
                         .foregroundStyle(model.hasAPIKey ? .green : .orange)
+                }
+                }
+
+                if model.voiceEngine == .grok {
+                    SecureField(
+                        model.hasXAIKey ? "xAI key stored in Keychain" : "xAI API key",
+                        text: $xaiKey
+                    )
+                    .textContentType(.password)
+                    HStack {
+                        Button(model.hasXAIKey ? "Replace Key" : "Save Key") {
+                            model.saveXAIKey(xaiKey)
+                            xaiKey = ""
+                        }
+                        .disabled(xaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if model.hasXAIKey {
+                            Button("Remove", role: .destructive) { model.removeXAIKey() }
+                        }
+                        Spacer()
+                        Text(model.hasXAIKey ? "Stored in macOS Keychain" : "Required")
+                            .font(.caption)
+                            .foregroundStyle(model.hasXAIKey ? .green : .orange)
+                    }
+                    if !model.hasXAIKey {
+                        Label(
+                            "Grok Voice cannot connect until an xAI API key is added.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
                 }
 
                 if model.voiceEngine == .cascade {
@@ -115,6 +148,24 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                     }
                 }
+            }
+
+            Section("Parallel work") {
+                Stepper(
+                    "Repositories at once: \(model.maxConcurrentAgents)",
+                    value: Binding(
+                        get: { model.maxConcurrentAgents },
+                        set: { model.setMaxConcurrentAgents($0) }
+                    ),
+                    in: 1...4
+                )
+                Text(
+                    model.maxConcurrentAgents == 1
+                        ? "One coding job runs at a time. Extra requests queue."
+                        : "Up to \(model.maxConcurrentAgents) repositories are coded in parallel, each by its own agent. A repository never runs two jobs at once."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section("Coding agent") {

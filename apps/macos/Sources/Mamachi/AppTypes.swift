@@ -232,6 +232,7 @@ enum InteractionMode: String, CaseIterable, Identifiable {
 enum VoiceEngine: String, CaseIterable, Identifiable {
     case realtime
     case cascade
+    case grok
 
     var id: String { rawValue }
 
@@ -239,6 +240,7 @@ enum VoiceEngine: String, CaseIterable, Identifiable {
         switch self {
         case .realtime: "Speech-to-speech (OpenAI Realtime)"
         case .cascade: "Cascaded (Scribe v2 → GPT-5.5 → ElevenLabs)"
+        case .grok: "Speech-to-speech (Grok Voice)"
         }
     }
 
@@ -246,8 +248,12 @@ enum VoiceEngine: String, CaseIterable, Identifiable {
         switch self {
         case .realtime: "One OpenAI Realtime model listens and speaks over a single WebSocket."
         case .cascade: "ElevenLabs Scribe v2 Realtime → GPT-5.5 (reasoning: none) → ElevenLabs Flash v2.5 · voice: Rachel"
+        case .grok: "xAI grok-voice-latest over the Realtime protocol at api.x.ai. Needs an xAI API key."
         }
     }
+
+    /// Which stored credential this engine connects with.
+    var requiresXAIKey: Bool { self == .grok }
 }
 
 enum ComputerCapability: String, CaseIterable, Identifiable {

@@ -30,6 +30,7 @@ function createTask(repositoryId: string, backend?: ExternalCodingBackend): Task
   return {
     id,
     repositoryId,
+    laneId: repositoryId,
     state: "running",
     spec: {
       repositoryId,

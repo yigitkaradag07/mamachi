@@ -14,6 +14,9 @@ final class AppModel: ObservableObject {
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
     @Published var activeTaskId: String?
+    /// Task ids holding a lane, in lane order. `activeTaskId` stays the most
+    /// recent one so single-lane surfaces keep working unchanged.
+    @Published var activeTaskIds: [String] = []
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -26,6 +29,8 @@ final class AppModel: ObservableObject {
     @Published var needsAPIKey = false
     @Published var hasElevenLabsKey = false
     @Published var needsElevenLabsKey = false
+    @Published var hasXAIKey = false
+    @Published var needsXAIKey = false
     @Published var drawerExpanded = false
     @Published var collapsedOverlaySize: OverlaySizePreset
     @Published var expandedOverlaySize: OverlaySizePreset
@@ -34,6 +39,10 @@ final class AppModel: ObservableObject {
     @Published var activationKey: ActivationKey
     @Published var activationMonitorActive = false
     @Published var codingAgentBackend: CodingAgentBackend
+    /// How many repositories may be coded in parallel. One repository is one
+    /// lane, so this is also the number of coding agents that can run at once.
+    /// Defaults to 1, which is the original single-job behavior.
+    @Published var maxConcurrentAgents: Int
     @Published private(set) var codingAgentStatuses: [CodingAgentStatus]
     @Published private(set) var codingAgentSetupInProgress = false
     @Published var primaryCodingModel: String
@@ -78,6 +87,12 @@ final class AppModel: ObservableObject {
     var activeTask: TaskViewState? {
         guard let activeTaskId else { return nil }
         return tasks.first(where: { $0.id == activeTaskId })
+    }
+
+    /// Every task holding a lane. With one lane this is `activeTask` alone;
+    /// with several it is what the drawer must show, in lane order.
+    var activeTasks: [TaskViewState] {
+        activeTaskIds.compactMap { id in tasks.first(where: { $0.id == id }) }
     }
 
     var pendingConfirmation: ConfirmationViewState? {
@@ -166,6 +181,8 @@ final class AppModel: ObservableObject {
         codingAgentBackend = CodingAgentBackend(
             rawValue: defaults.string(forKey: "codingAgentBackend") ?? ""
         ) ?? .omp
+        let storedConcurrency = defaults.integer(forKey: "maxConcurrentAgents")
+        maxConcurrentAgents = storedConcurrency == 0 ? 1 : min(4, max(1, storedConcurrency))
         codingAgentStatuses = CodingAgentBackend.allCases.map(CodingAgentStatus.unavailable)
         primaryCodingModel = defaults.string(forKey: "primaryCodingModel") ?? ""
         fastCodingModel = defaults.string(forKey: "fastCodingModel") ?? "openai-codex/gpt-5.4-mini"
@@ -195,6 +212,7 @@ final class AppModel: ObservableObject {
         transcripts = (try? transcriptStore?.load()) ?? []
         hasAPIKey = ((try? keychain.loadAPIKey()) ?? nil) != nil
         hasElevenLabsKey = ((try? keychain.loadElevenLabsKey()) ?? nil) != nil
+        hasXAIKey = ((try? keychain.loadXAIKey()) ?? nil) != nil
         workspace = UserDefaults.standard.string(forKey: "workspace")
             ?? ProcessInfo.processInfo.environment["MAMACHI_WORKSPACE"]
             ?? (try? DaemonProcess.projectRoot().path)
@@ -306,6 +324,17 @@ final class AppModel: ObservableObject {
         defaults.set(fastCodingModel, forKey: "fastCodingModel")
         defaults.set(codingThinkingLevel, forKey: "codingThinkingLevel")
         defaults.set(automaticModelRouting, forKey: "automaticModelRouting")
+        syncRuntimeSettings()
+    }
+
+    /// One repository is one lane, so this is also how many coding agents may
+    /// run at once. The daemon still refuses a second job in the same
+    /// repository whatever this is set to.
+    func setMaxConcurrentAgents(_ value: Int) {
+        let clamped = min(4, max(1, value))
+        guard clamped != maxConcurrentAgents else { return }
+        maxConcurrentAgents = clamped
+        UserDefaults.standard.set(clamped, forKey: "maxConcurrentAgents")
         syncRuntimeSettings()
     }
 
@@ -467,6 +496,25 @@ final class AppModel: ObservableObject {
             return
         }
         do {
+            // Grok speaks the Realtime protocol at api.x.ai and authenticates
+            // with its own key; requiring an OpenAI key for it would be asking
+            // for a credential the session never uses.
+            if voiceEngine.requiresXAIKey {
+                guard let xaiKey = try keychain.loadXAIKey(), !xaiKey.isEmpty else {
+                    resumeEngagementAfterKey = isEngaged
+                    isEngaged = false
+                    ipc.reportVoiceEngagement(false, playback: nil)
+                    needsXAIKey = true
+                    errorMessage = "Add an xAI API key to use Grok Voice."
+                    openSettings()
+                    return
+                }
+                needsXAIKey = false
+                voiceState = .connecting
+                ipc.reportVoiceEngagement(isEngaged, playback: nil)
+                ipc.sendRequest(type: "voice.connect", payload: ["xaiApiKey": xaiKey])
+                return
+            }
             guard let apiKey = try keychain.loadAPIKey(), !apiKey.isEmpty else {
                 resumeEngagementAfterKey = isEngaged
                 isEngaged = false
@@ -558,6 +606,35 @@ final class AppModel: ObservableObject {
             resumeEngagementAfterKey = false
             if shouldEngage { isEngaged = true }
             if shouldEngage || pendingText != nil { connectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveXAIKey(_ rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            removeXAIKey()
+            return
+        }
+        do {
+            try keychain.saveXAIKey(key)
+            hasXAIKey = true
+            needsXAIKey = false
+            let shouldEngage = resumeEngagementAfterKey
+            resumeEngagementAfterKey = false
+            if shouldEngage { isEngaged = true }
+            if shouldEngage || pendingText != nil { connectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeXAIKey() {
+        do {
+            try keychain.deleteXAIKey()
+            hasXAIKey = false
+            if voiceEngine == .grok { disconnectVoice() }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -938,6 +1015,7 @@ final class AppModel: ObservableObject {
             type: "settings.update",
             payload: [
                 "codingBackend": codingAgentBackend.rawValue,
+                "maxConcurrentAgents": maxConcurrentAgents,
                 "primaryModel": primaryCodingModel,
                 "fastModel": fastCodingModel,
                 "thinkingLevel": codingThinkingLevel,
@@ -1046,6 +1124,8 @@ final class AppModel: ObservableObject {
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
         activeTaskId = rawSnapshot["activeTaskId"] as? String
+        activeTaskIds = (rawSnapshot["activeTasks"] as? [[String: Any]] ?? [])
+            .compactMap { $0["taskId"] as? String }
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })

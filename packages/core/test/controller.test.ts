@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskController } from "../src/controller.ts";
+import { replayEvents } from "../src/domain.ts";
 import { EventStore } from "../src/event-store.ts";
 
 const spec = {
@@ -427,7 +428,7 @@ describe("TaskController", () => {
         Bun.randomUUIDv7(),
         taskId,
         "bash",
-        { command: "git push origin main" },
+        { command: "git push origin feature/rate-limit" },
       );
       if (proposed.status !== "confirmation_required") throw new Error("Risky action was not held for approval");
 
@@ -462,7 +463,7 @@ describe("TaskController", () => {
         Bun.randomUUIDv7(),
         taskId,
         "bash",
-        { command: "git push origin main" },
+        { command: "git push origin feature/rate-limit" },
       );
       expect(consumed.status).toBe("accepted");
       snapshot = controller.snapshot();
@@ -472,7 +473,7 @@ describe("TaskController", () => {
         Bun.randomUUIDv7(),
         taskId,
         "bash",
-        { command: "git push origin main" },
+        { command: "git push origin feature/rate-limit" },
       );
       expect(repeated.status).toBe("confirmation_required");
       expect(controller.snapshot().confirmations).toHaveLength(2);
@@ -582,4 +583,189 @@ describe("TaskController", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+});
+
+describe("TaskController lanes", () => {
+  const validateEvidence = () => ({
+    valid: true,
+    implementationComplete: true,
+    verificationComplete: true,
+    explanation: "test validator",
+  });
+
+  function submitTo(controller: TaskController, repositoryId: string): string {
+    const result = controller.handle({
+      id: Bun.randomUUIDv7(),
+      type: "task.submit",
+      actor: "voice",
+      expectedRevision: null,
+      payload: { ...spec, repositoryId },
+    });
+    if (result.status !== "accepted" || !result.taskId) throw new Error("Task submission failed");
+    return result.taskId;
+  }
+
+  function stateOf(controller: TaskController, taskId: string): string {
+    const task = controller.snapshot().tasks.find((candidate) => candidate.id === taskId);
+    if (!task) throw new Error(`Task ${taskId} is missing`);
+    return task.state;
+  }
+
+  test("one lane per repository runs in parallel up to the configured limit", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence, maxConcurrentAgents: () => 2 });
+      const api = submitTo(controller, "/api");
+      const web = submitTo(controller, "/web");
+      const cli = submitTo(controller, "/cli");
+
+      expect(stateOf(controller, api)).toBe("running");
+      expect(stateOf(controller, web)).toBe("running");
+      // The third repository waits for a free lane, not for a free repository.
+      expect(stateOf(controller, cli)).toBe("queued");
+      expect(controller.snapshot().activeTasks).toEqual([
+        { laneId: "/api", taskId: api },
+        { laneId: "/web", taskId: web },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a second task for the same repository always waits, whatever the limit", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence, maxConcurrentAgents: () => 4 });
+      const first = submitTo(controller, "/api");
+      const second = submitTo(controller, "/api");
+
+      // Two writers in one working copy would defeat WorkspaceGuard's tree
+      // fingerprint, so a repository is a lane and a lane holds one job.
+      expect(stateOf(controller, first)).toBe("running");
+      expect(stateOf(controller, second)).toBe("queued");
+      expect(controller.snapshot().activeTasks).toEqual([{ laneId: "/api", taskId: first }]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("the default limit of one reproduces the single mutating job exactly", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence });
+      const api = submitTo(controller, "/api");
+      const web = submitTo(controller, "/web");
+
+      expect(stateOf(controller, api)).toBe("running");
+      expect(stateOf(controller, web)).toBe("queued");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a finishing task hands its lane to the next queued task for that lane", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence, maxConcurrentAgents: () => 2 });
+      const api = submitTo(controller, "/api");
+      const web = submitTo(controller, "/web");
+      const apiSecond = submitTo(controller, "/api");
+      expect(stateOf(controller, apiSecond)).toBe("queued");
+
+      const finished = controller.completeTask(Bun.randomUUIDv7(), api, "done", [Bun.randomUUIDv7()]);
+      expect(finished.status).toBe("accepted");
+
+      // Handoff is atomic and lane-local: /web is untouched.
+      expect(stateOf(controller, apiSecond)).toBe("running");
+      expect(stateOf(controller, web)).toBe("running");
+      expect(controller.snapshot().activeTasks).toEqual([
+        { laneId: "/web", taskId: web },
+        { laneId: "/api", taskId: apiSecond },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("recovery interrupts every lane in one transaction and resumes none", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence, maxConcurrentAgents: () => 2 });
+      const api = submitTo(controller, "/api");
+      const web = submitTo(controller, "/web");
+
+      const beforeSeq = controller.snapshot().seq;
+      expect(controller.recoverAfterRestart(Bun.randomUUIDv7()).status).toBe("accepted");
+
+      expect(stateOf(controller, api)).toBe("paused");
+      expect(stateOf(controller, web)).toBe("paused");
+      // A paused task keeps its lane reserved so it can resume into the same
+      // repository — exactly what the single slot did before lanes existed.
+      // Nothing is running, and nothing resumes without an explicit command.
+      expect(controller.snapshot().activeTasks).toEqual([
+        { laneId: "/api", taskId: api },
+        { laneId: "/web", taskId: web },
+      ]);
+      expect(controller.snapshot().tasks.every((task) => task.activeRunId === null)).toBe(true);
+      const recovered = controller.eventsAfter(beforeSeq);
+      expect(recovered.filter((event) => event.type === "run.interrupted")).toHaveLength(2);
+      expect(recovered.every((event) => event.correlationId === recovered[0]?.correlationId)).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a task whose lane another task holds cannot record evidence or finish", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, { validateEvidence, maxConcurrentAgents: () => 2 });
+      submitTo(controller, "/api");
+      const queued = submitTo(controller, "/api");
+
+      expect(controller.completeTask(Bun.randomUUIDv7(), queued, "done", [Bun.randomUUIDv7()])).toMatchObject({
+        status: "rejected",
+        code: "invalid_state",
+      });
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("an event log written before lanes replays into repository-derived lanes", () => {
+  const store = new EventStore();
+  try {
+    const controller = new TaskController(store, {
+      validateEvidence: () => ({
+        valid: true,
+        implementationComplete: true,
+        verificationComplete: true,
+        explanation: "test validator",
+      }),
+    });
+    const result = controller.handle({
+      id: Bun.randomUUIDv7(),
+      type: "task.submit",
+      actor: "voice",
+      expectedRevision: null,
+      payload: { ...spec, repositoryId: "/legacy" },
+    });
+    if (result.status !== "accepted" || !result.taskId) throw new Error("Task submission failed");
+
+    // Strip laneId the way a database written before this feature would have
+    // stored it. Replay must still place the run in a lane, or an existing
+    // installation cannot boot.
+    const legacyEvents = store.readAfter().map((event) => {
+      if (event.type !== "task.started") return event;
+      const { laneId: _laneId, ...payload } = event.payload;
+      return { ...event, payload } as typeof event;
+    });
+    expect(legacyEvents.some((event) => event.type === "task.started" && !("laneId" in event.payload))).toBe(true);
+
+    const replayed = replayEvents(legacyEvents);
+    expect([...replayed.activeTaskIds]).toEqual([["/legacy", result.taskId]]);
+    expect(replayed.tasks.get(result.taskId)?.laneId).toBe("/legacy");
+  } finally {
+    store.close();
+  }
 });

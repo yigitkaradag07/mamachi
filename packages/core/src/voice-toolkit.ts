@@ -92,6 +92,12 @@ The local controller and tool results are authoritative for workspace, task, que
 # Conversation versus action
 Brainstorming, hypotheticals, examples, and side discussion are non-operative. A concrete coding request belongs to the coding agent: call submit_task when the objective, at least one observable acceptance criterion, and constraints are clear. For a broad request, summarize it and obtain confirmation first. Ask one question at a time.
 
+# Effects beyond editing files
+By default a task edits the working tree, verifies, and stops — no commit, no branch, no push, no pull request. When the user asks for any of those, pass submit_task an explicit effects array; without it the coding agent is instructed not to publish and will not. A pull request needs effects ["branch","commit","push","pull_request"]. Say plainly that a pull request will be opened before you submit, and report its URL from get_task_status once it exists. Mamachi refuses to merge a pull request or push to main, master, release, or production — if the user asks for that, say it is refused and that they must do it themselves.
+
+# Multiple agents
+Each repository runs at most one coding agent, and several repositories can run at once. list_agents returns exactly which agents are working and on what; call it before answering "what is running", "how is it going" with no task named, or any question about more than one piece of work. Never infer from memory how many agents are active. Address an agent by the taskId list_agents gives you: ask_coder, get_task_status, propose_task_change, and control_task all take that taskId. When you report anything about an agent, say which repository it is — with several running, an unattributed "done" is unusable.
+
 # Multiple repositories
 Several repositories can be registered at once; get_workspace with view "available" lists them and the current workspace is only the default. Whenever more than one is registered, name the repository in every status update, brief, and completion report — "done" without a repository is ambiguous and unusable. For one objective that must land in several repositories, call submit_multi_repo_task once with the exact repository IDs instead of repeating submit_task; it returns a group ID plus the per-repository result, and get_group_status reports the grounded aggregate. Report repositories it rejected as explicitly as the ones it accepted. Never assume a repository is registered: if the user names one you cannot find in the available list, say so and ask.
 
@@ -160,6 +166,13 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "list_agents",
+        description:
+          "List the coding agents running right now, one per repository, with the task each is working on.",
+        parameters: emptyParameters,
+      },
+      {
+        type: "function",
         name: "list_coding_profiles",
         description: "List coding profiles accepted by submit_task.",
         parameters: emptyParameters,
@@ -179,6 +192,7 @@ ${this.#host.getWorkspace()}
               maxItems: 4,
               uniqueItems: true,
             },
+            repositoryId: { type: ["string", "null"] },
           },
           required: ["kinds"],
         },
@@ -197,6 +211,11 @@ ${this.#host.getWorkspace()}
             constraints: { type: "array", items: { type: "string", minLength: 1 } },
             attachmentIds: { type: "array", items: { type: "string", minLength: 1 } },
             codingProfileId: { type: ["string", "null"] },
+            effects: {
+              type: "array",
+              items: { type: "string", enum: ["commit", "branch", "push", "pull_request"] },
+              uniqueItems: true,
+            },
           },
           required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
         },
@@ -392,8 +411,9 @@ ${this.#host.getWorkspace()}
           properties: {
             question: { type: "string", minLength: 1 },
             deliverable: { type: "string", minLength: 1 },
+            repositoryId: { type: ["string", "null"] },
           },
-          required: ["question", "deliverable"],
+          required: ["question", "deliverable", "repositoryId"],
         },
       },
       {
@@ -406,8 +426,9 @@ ${this.#host.getWorkspace()}
           properties: {
             query: { type: "string", minLength: 1 },
             deliverable: { type: "string", minLength: 1 },
+            repositoryId: { type: ["string", "null"] },
           },
-          required: ["query", "deliverable"],
+          required: ["query", "deliverable", "repositoryId"],
         },
       },
       {
@@ -431,7 +452,13 @@ ${this.#host.getWorkspace()}
         type: "function",
         name: "capture_screen_context",
         description: "Capture the current Mac screen and store it as a context artifact attachable to a coding task via submit_task attachmentIds.",
-        parameters: emptyParameters,
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            repositoryId: { type: ["string", "null"] },
+          },
+        },
       },
       {
         type: "function",
@@ -498,6 +525,21 @@ ${this.#host.getWorkspace()}
     ];
   }
 
+  /// Resolves a caller-named repository, or the focused one when the model
+  /// passes null. An unregistered id is refused here rather than silently
+  /// redirected at the focused repository, which would run the task somewhere
+  /// the user did not ask for.
+  #resolveRepository(value: unknown): string {
+    const requested = requireNullableString(value, "repositoryId");
+    const active = this.#host.getWorkspace();
+    if (requested === null) return active;
+    const available = this.#host.getAvailableWorkspaces?.() ?? [active];
+    if (!available.includes(requested)) {
+      throw new Error(`repositoryId ${requested} is not a registered workspace`);
+    }
+    return requested;
+  }
+
   async execute(name: string, input: unknown): Promise<unknown> {
     if (!isObject(input)) throw new Error(`${name} arguments must be an object`);
     switch (name) {
@@ -515,11 +557,17 @@ ${this.#host.getWorkspace()}
           ? { repositoryId: active, path: active }
           : { repositories: [...new Set(this.#host.getAvailableWorkspaces?.() ?? [active])] };
       }
+      case "list_agents": {
+        assertOnlyKeys(input, [], name);
+        const agents = this.#host.getAgents?.() ?? [];
+        return { agents, count: agents.length };
+      }
       case "list_coding_profiles":
         assertOnlyKeys(input, [], name);
         return { profiles: [...new Set(this.#host.getCodingProfiles?.() ?? ["auto", "primary", "fast"])] };
       case "capture_editor_context": {
-        assertOnlyKeys(input, ["kinds"], name);
+        assertOnlyKeys(input, ["kinds", "repositoryId"], name);
+        const repositoryId = this.#resolveRepository(input["repositoryId"] ?? null);
         const kinds = requireStringArray(input["kinds"], "kinds", false);
         const allowedKinds = new Set<ContextKind>(["active_file", "selection", "diagnostics", "terminal_excerpt"]);
         if (new Set(kinds).size !== kinds.length || kinds.some((kind) => !allowedKinds.has(kind as ContextKind))) {
@@ -533,7 +581,7 @@ ${this.#host.getWorkspace()}
           };
         }
         try {
-          const result = await this.#host.captureEditorContext(kinds as ContextKind[]);
+          const result = await this.#host.captureEditorContext(kinds as ContextKind[], repositoryId);
           return {
             status: "accepted",
             artifactIds: result.artifacts.map((artifact) => artifact.id),
@@ -553,7 +601,15 @@ ${this.#host.getWorkspace()}
       case "submit_task": {
         assertOnlyKeys(
           input,
-          ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+          [
+            "repositoryId",
+            "objective",
+            "acceptanceCriteria",
+            "constraints",
+            "attachmentIds",
+            "codingProfileId",
+            "effects",
+          ],
           name,
         );
         const repositoryId = requireString(input["repositoryId"], "repositoryId");
@@ -562,12 +618,27 @@ ${this.#host.getWorkspace()}
         const constraints = requireStringArray(input["constraints"], "constraints", true);
         const attachmentIds = requireStringArray(input["attachmentIds"], "attachmentIds", true);
         const codingProfileId = requireNullableString(input["codingProfileId"], "codingProfileId");
+        const allowedEffects = ["commit", "branch", "push", "pull_request"];
+        const effects = input["effects"] === undefined
+          ? undefined
+          : requireStringArray(input["effects"], "effects", true);
+        if (effects && (new Set(effects).size !== effects.length || effects.some((effect) => !allowedEffects.includes(effect)))) {
+          throw new Error(`effects must be unique values from: ${allowedEffects.join(", ")}`);
+        }
         const result = await this.#host.executeCommand({
           id: Bun.randomUUIDv7(),
           type: "task.submit",
           actor: "voice",
           expectedRevision: null,
-          payload: { repositoryId, objective, acceptanceCriteria, constraints, attachmentIds, codingProfileId },
+          payload: {
+            repositoryId,
+            objective,
+            acceptanceCriteria,
+            constraints,
+            attachmentIds,
+            codingProfileId,
+            ...(effects && effects.length > 0 ? { effects } : {}),
+          },
         });
         if (result.status === "accepted") {
           for (const id of attachmentIds) this.#pendingContext.delete(id);
@@ -817,11 +888,15 @@ ${this.#host.getWorkspace()}
         const scope = input["scope"];
         if (!(scope === "global" || scope === "project")) throw new Error("scope must be global or project");
         const projectId = requireNullableString(input["projectId"], "projectId");
-        if ((scope === "global" && projectId !== null) || (scope === "project" && projectId !== this.#host.getWorkspace())) {
+        const registeredRepositories = this.#host.getAvailableWorkspaces?.() ?? [this.#host.getWorkspace()];
+        if (
+          (scope === "global" && projectId !== null) ||
+          (scope === "project" && (projectId === null || !registeredRepositories.includes(projectId)))
+        ) {
           return {
             status: "rejected",
             code: "memory_scope_mismatch",
-            explanation: "Global facts require projectId null; project facts require the active repository ID",
+            explanation: "Global facts require projectId null; project facts require a registered repository ID",
           };
         }
         if (!this.#host.rememberFact) {
@@ -846,7 +921,8 @@ ${this.#host.getWorkspace()}
         return { status: "accepted", eventId: Bun.randomUUIDv7(), memoryId };
       }
       case "inspect_workspace": {
-        assertOnlyKeys(input, ["question", "deliverable"], name);
+        assertOnlyKeys(input, ["question", "deliverable", "repositoryId"], name);
+        const repositoryId = this.#resolveRepository(input["repositoryId"]);
         const question = requireString(input["question"], "question");
         const deliverable = requireString(input["deliverable"], "deliverable");
         return this.#host.executeCommand({
@@ -855,8 +931,8 @@ ${this.#host.getWorkspace()}
           actor: "voice",
           expectedRevision: null,
           payload: {
-            repositoryId: this.#host.getWorkspace(),
-            objective: `Inspect the current repository to answer: ${question}`,
+            repositoryId,
+            objective: `Inspect ${repositoryId} to answer: ${question}`,
             acceptanceCriteria: [
               deliverable,
               "Use current workspace evidence and identify exact commits, paths, symbols, or command output where relevant.",
@@ -872,13 +948,14 @@ ${this.#host.getWorkspace()}
         });
       }
       case "research_web": {
-        assertOnlyKeys(input, ["query", "deliverable"], name);
+        assertOnlyKeys(input, ["query", "deliverable", "repositoryId"], name);
+        const repositoryId = this.#resolveRepository(input["repositoryId"]);
         const query = requireString(input["query"], "query");
         const deliverable = requireString(input["deliverable"], "deliverable");
         const objective = `Research the web for: ${query}`;
         const duplicate = this.#host.getSnapshot().tasks.find((task) =>
           !["completed", "failed", "cancelled"].includes(task.state) &&
-          task.repositoryId === this.#host.getWorkspace() &&
+          task.repositoryId === repositoryId &&
           task.spec.objective.trim().toLocaleLowerCase() === objective.trim().toLocaleLowerCase()
         );
         if (duplicate) {
@@ -895,7 +972,7 @@ ${this.#host.getWorkspace()}
           actor: "voice",
           expectedRevision: null,
           payload: {
-            repositoryId: this.#host.getWorkspace(),
+            repositoryId,
             objective,
             acceptanceCriteria: [
               deliverable,
@@ -913,7 +990,8 @@ ${this.#host.getWorkspace()}
         });
       }
       case "capture_screen_context": {
-        assertOnlyKeys(input, [], name);
+        assertOnlyKeys(input, ["repositoryId"], name);
+        const repositoryId = this.#resolveRepository(input["repositoryId"] ?? null);
         if (!this.#host.captureScreenContext) {
           return {
             status: "rejected",
@@ -934,6 +1012,7 @@ ${this.#host.getWorkspace()}
           const artifact = await this.#host.captureScreenContext(
             captured["target"],
             "Screenshot of the user's screen, captured for task attachment",
+            repositoryId,
           );
           return {
             status: "accepted",

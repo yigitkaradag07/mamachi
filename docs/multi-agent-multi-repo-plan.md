@@ -44,6 +44,11 @@ başka türlü upstream'e girmesi mümkün değil:
 
 ## Faz 1 — Multi-agent (lane modeli)
 
+> **Durum:** çekirdek tamamlandı. Lane kimliği repo yolundan türetiliyor, bu
+> yüzden `lane.opened`/`lane.closed` event'lerine gerek kalmadı — plandan
+> sapma, gerekçesi: daha az protokol yüzeyi, repo tekilliği yapısal olarak
+> garanti. Ses adresleme (`list_agents`, brief atfı) da tamam.
+
 **Fikir:** tek `activeTaskId` slotu yerine adlandırılmış **lane**'ler. Bir lane = bir eşzamanlı
 mutating yürütme hattı = bir `WorkspaceGuard` + bir backend runner örneği. Task'lar submit anında
 bir lane'e bağlanır (varsayılan: repo kimliğinden türeyen lane).
@@ -222,6 +227,10 @@ Tek bir sesli istekten N repo'ya iş dağıtmak için:
 
 ## Faz 3 — PR açma
 
+> **Durum:** tamamlandı. `spec.effects`, policy'ye PR basamağı + **trunk push
+> ve merge için sert ret**, effect'e bağlı prompt, `pull_request` kanıt sınıfı
+> ve `FactProjector.pullRequests`.
+
 ### 3.1 Effect modeli (protokol)
 
 Bugün commit yetkisi **regex ile** çıkarılıyor: `taskAllowsGitMetadataWrite`
@@ -276,6 +285,11 @@ yeterince denetlenebilir değil. Yerine:
 ---
 
 ## Faz 4 — Grok speech-to-speech (bonus)
+
+> **Durum:** tamamlandı — ama plandaki iki varyanttan **hiçbiri** değil.
+> docs.x.ai doğrulandı: xAI Voice Agent OpenAI Realtime protokolünü konuşuyor,
+> yani yeni bir bridge yerine mevcut `RealtimeBridge` farklı bir host'a
+> yönlendirildi.
 
 `CONTRIBUTING.md` "Extension lane 2" adımlarını birebir izler. `voice-bridge.ts` saf kontrat;
 iki motor da 23 tool'u `createVoiceToolkit`'ten kurar.

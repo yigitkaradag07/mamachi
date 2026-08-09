@@ -23,8 +23,14 @@ export const thinkingLevels = ["inherit", "auto", "off", "minimal", "low", "medi
 
 export type CodingThinkingLevel = (typeof thinkingLevels)[number];
 
+/// Upper bound on lanes running at once. 1 keeps the original
+/// single-mutating-job behavior; the cap exists because every extra lane is a
+/// real coding agent spending real tokens against a real working copy.
+export const maxSupportedConcurrentAgents = 4;
+
 export interface RuntimeSettings {
   codingBackend: CodingBackend;
+  maxConcurrentAgents: number;
   primaryModel: string;
   fastModel: string;
   thinkingLevel: CodingThinkingLevel;
@@ -38,6 +44,7 @@ export interface RuntimeSettings {
 
 export const defaultRuntimeSettings: RuntimeSettings = {
   codingBackend: "omp",
+  maxConcurrentAgents: 1,
   primaryModel: "",
   fastModel: "openai-codex/gpt-5.4-mini",
   thinkingLevel: "inherit",
@@ -104,6 +111,7 @@ export function parseRuntimeSettings(input: unknown): RuntimeSettings {
   const keys = Object.keys(value);
   const expected = [
     "codingBackend",
+    "maxConcurrentAgents",
     "primaryModel",
     "fastModel",
     "thinkingLevel",
@@ -118,6 +126,7 @@ export function parseRuntimeSettings(input: unknown): RuntimeSettings {
     throw new Error("settings.update payload has unexpected fields");
   }
   const codingBackend = value["codingBackend"];
+  const maxConcurrentAgents = value["maxConcurrentAgents"];
   const primaryModel = value["primaryModel"];
   const fastModel = value["fastModel"];
   const thinkingLevel = value["thinkingLevel"];
@@ -126,6 +135,13 @@ export function parseRuntimeSettings(input: unknown): RuntimeSettings {
   const computerConfirmationMode = value["computerConfirmationMode"];
   if (typeof codingBackend !== "string" || !codingBackends.includes(codingBackend as CodingBackend)) {
     throw new Error(`codingBackend must be one of: ${codingBackends.join(", ")}`);
+  }
+  if (
+    !Number.isInteger(maxConcurrentAgents) ||
+    (maxConcurrentAgents as number) < 1 ||
+    (maxConcurrentAgents as number) > maxSupportedConcurrentAgents
+  ) {
+    throw new Error(`maxConcurrentAgents must be an integer between 1 and ${maxSupportedConcurrentAgents}`);
   }
   if (typeof primaryModel !== "string" || primaryModel.length > 200) {
     throw new Error("primaryModel must be a string of at most 200 characters");
@@ -175,6 +191,7 @@ export function parseRuntimeSettings(input: unknown): RuntimeSettings {
   }
   return {
     codingBackend: codingBackend as CodingBackend,
+    maxConcurrentAgents: maxConcurrentAgents as number,
     primaryModel: primaryModel.trim(),
     fastModel: fastModel.trim(),
     thinkingLevel: thinkingLevel as CodingThinkingLevel,

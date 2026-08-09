@@ -14,7 +14,11 @@ import type { VoiceBrief } from "./voice-brief-store.ts";
 /// Which voice pipeline serves the session. `realtime` is the existing
 /// OpenAI speech-to-speech bridge; `cascade` is STT (ElevenLabs Scribe v2
 /// Realtime) → LLM (GPT-5.5, Responses API) → TTS (ElevenLabs Flash v2.5).
-export const voiceEngines = ["realtime", "cascade"] as const;
+/// `grok` is xAI's Voice Agent endpoint. It speaks the OpenAI Realtime
+/// protocol, so it is served by `RealtimeBridge` pointed at a different host
+/// rather than by a bridge of its own — the alternative would be a duplicate
+/// of a thousand lines for a different URL.
+export const voiceEngines = ["realtime", "cascade", "grok"] as const;
 export type VoiceEngine = (typeof voiceEngines)[number];
 
 /// GPT-5.5 renamed GPT-5's "minimal" to "none"; `none` is the low-latency
@@ -36,7 +40,13 @@ export interface PlaybackCursor {
 export interface VoiceConnectKeys {
   openaiApiKey?: string;
   elevenLabsApiKey?: string;
+  xaiApiKey?: string;
 }
+
+/// xAI Voice Agent defaults, from docs.x.ai: PCM 24 kHz little-endian, the
+/// same duplex audio contract the OpenAI adapter already speaks.
+export const grokRealtimeEndpoint = "wss://api.x.ai/v1/realtime";
+export const defaultGrokVoiceModel = "grok-voice-latest";
 
 /// Common surface driven by the daemon for either voice pipeline.
 export interface VoiceBridge {
@@ -54,6 +64,32 @@ export interface VoiceBridge {
   refreshComputerControlConfiguration(): void;
 }
 
+/// One running coding agent, as the voice model sees it. A lane is a
+/// repository, so "which agent" and "which repository" are the same question.
+export interface AgentSummary {
+  laneId: string;
+  repositoryId: string;
+  taskId: string;
+  backend: string | null;
+  state: string;
+  objective: string;
+  phase: string | null;
+}
+
+/// Short repository name to attribute a task to, or null when only one
+/// repository is registered and naming it in every sentence is noise.
+export function repositoryLabelForTask(
+  snapshot: ControllerSnapshot,
+  taskId: string,
+  registeredRepositories: readonly string[],
+): string | null {
+  if (registeredRepositories.length <= 1) return null;
+  const repositoryId = snapshot.tasks.find((task) => task.id === taskId)?.repositoryId;
+  if (!repositoryId) return null;
+  const name = repositoryId.split("/").filter(Boolean).at(-1);
+  return name && name.length > 0 ? name : repositoryId;
+}
+
 /// Controller/daemon callbacks a voice pipeline needs to ground itself and
 /// execute tools. Mirrors the callback portion of `RealtimeBridgeOptions` so
 /// `daemon.ts` wires both engines from one option set.
@@ -65,10 +101,11 @@ export interface VoiceHostCallbacks {
   getComputerConfirmationMode?: () => ComputerConfirmationMode;
   getSnapshot: () => ControllerSnapshot;
   getTaskFacts?: (taskId: string) => TaskFacts | undefined;
+  getAgents?: () => readonly AgentSummary[];
   getGroupFacts?: (groupId: string) => GroupFacts | undefined;
   getTaskArtifact?: (taskId: string, artifactId: string) => EvidenceArtifact | null;
   executeCommand: (command: unknown) => Promise<ActionResult>;
-  captureEditorContext?: (kinds: readonly ContextKind[]) => Promise<{
+  captureEditorContext?: (kinds: readonly ContextKind[], repositoryId?: string) => Promise<{
     artifacts: Array<{ id: string; kind: ContextKind; summary: string }>;
     errors: Array<{ kind: ContextKind; error: string }>;
   }>;
@@ -86,7 +123,7 @@ export interface VoiceHostCallbacks {
   emit: (type: string, payload: unknown) => void;
   /// Registers a screen capture as an attachable context artifact (returns
   /// the stored artifact) so voice can hand pixels to the coding agent.
-  captureScreenContext?: (path: string, summary: string) => Promise<CapturedContext>;
+  captureScreenContext?: (path: string, summary: string, repositoryId?: string) => Promise<CapturedContext>;
 }
 
 /// What the toolkit sees: daemon callbacks plus the little bridge state the

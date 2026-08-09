@@ -8,6 +8,7 @@ import {
   defaultCascadeVoiceId,
   defaultSttModelId,
   defaultTtsModelId,
+  repositoryLabelForTask,
 } from "./voice-bridge.ts";
 import type {
   CascadeBridgeOptions,
@@ -1090,7 +1091,16 @@ export class CascadeBridge implements VoiceBridge {
       notificationKind === "attention" ? "Coder needs your attention" :
       notificationKind === "failure" ? "Coding task failed" :
       "Coding task finished";
-    const summary = detail.trim().slice(0, 1_200);
+    // With several agents running, an unattributed "finished" cannot be acted
+    // on. Attribution is derived from controller state at queue time, never
+    // from what the model remembers.
+    const repository = repositoryLabelForTask(
+      this.#options.getSnapshot(),
+      event.taskId,
+      this.#options.getAvailableWorkspaces?.() ?? [this.#options.getWorkspace()],
+    );
+    const detailText = detail.trim().slice(0, 1_200);
+    const summary = repository ? `[${repository}] ${detailText}` : detailText;
     return {
       taskId: event.taskId,
       kind,

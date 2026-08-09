@@ -15,7 +15,11 @@ export interface CapturedContext {
   createdAt: string;
 }
 
-export type EvidenceKind = "tool_result" | "file_change" | "verification";
+export type EvidenceKind = "tool_result" | "file_change" | "verification" | "pull_request";
+
+/// A pull request URL in tool output. Recording it as its own evidence kind is
+/// what lets a brief name the PR instead of the model recalling it.
+const pullRequestUrlPattern = /https:\/\/(?:github\.com|gitlab\.com)\/[\w.-]+\/[\w.-]+\/(?:pull|merge_requests)\/\d+/i;
 
 export interface EvidenceArtifact {
   id: string;
@@ -222,18 +226,25 @@ export class ArtifactStore {
       ["rename", "rename_file", "code_actions"].includes(String(details["action"]));
     const declaredMutation = ["edit", "write", "ast_edit"].includes(input.toolName) || lspMutation;
     const changedFiles = attributedChanges ?? (declaredMutation ? extractToolPaths(input.input) : []);
+    const pullRequestUrl = pullRequestUrlPattern.exec(safeResultExcerpt(input.result))?.[0] ?? null;
+    // A pull request is an outward-facing effect, never a verification: it
+    // must not satisfy the completion gate's "verified after the last change"
+    // requirement. Classified after file changes so an edit stays an edit.
     const kind: EvidenceKind =
       changedFiles.length > 0
         ? "file_change"
-        : input.toolName === "bash" && verificationCommandPattern.test(command)
-          ? "verification"
-          : "tool_result";
+        : pullRequestUrl !== null && !input.isError
+          ? "pull_request"
+          : input.toolName === "bash" && verificationCommandPattern.test(command)
+            ? "verification"
+            : "tool_result";
     const successful = !input.isError;
     const inputSummary = safeInputSummary(input.input, assessment.category);
     const summary = `${input.toolName}: ${inputSummary}`;
     const payload = {
       inputSummary,
       changedFiles,
+      ...(pullRequestUrl ? { pullRequestUrl } : {}),
       resultExcerpt:
         assessment.category === "credential_access"
           ? "[credential-sensitive result omitted]"

@@ -102,11 +102,15 @@ final class OverlayPanelControllerTests: XCTestCase {
 
             // Preserving the intended anchor through clamping must not swallow
             // a real move: dragging the overlay is still what sets its home.
+            // Relative to where the panel actually is: the default anchor sits
+            // 42pt above the visible frame, whose origin depends on the Dock.
+            let startAnchor = panelAnchor(from: controller)
             let moved = panel(from: controller).frame.offsetBy(dx: 40, dy: 30)
             panel(from: controller).setFrame(moved, display: false)
             await nextMainActorTurn()
             let draggedAnchor = panelAnchor(from: controller)
-            XCTAssertEqual(draggedAnchor.y, 126, accuracy: 0.001)
+            XCTAssertEqual(draggedAnchor.y, startAnchor.y + 30, accuracy: 0.001)
+            XCTAssertEqual(draggedAnchor.x, startAnchor.x + 40, accuracy: 0.001)
 
             model.drawerExpanded = true
             await nextMainActorTurn()

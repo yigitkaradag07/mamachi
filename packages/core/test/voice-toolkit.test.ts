@@ -26,6 +26,7 @@ function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
   return {
     id: "task-1",
     repositoryId: "/repo",
+    laneId: "/repo",
     state: "running",
     spec: {
       repositoryId: "/repo",
@@ -53,6 +54,7 @@ function makeSnapshot(tasks: TaskRecord[] = [makeTask()]): ControllerSnapshot {
   return {
     seq: 1,
     activeTaskId: tasks[0]?.id ?? null,
+    activeTasks: [],
     queue: tasks.map((task) => task.id),
     tasks,
     runs: [],
@@ -70,6 +72,7 @@ function makeFacts(taskId: string): TaskFacts {
     implementationState: "changed",
     verificationState: "pending",
     changedFiles: ["src/auth.ts"],
+    pullRequests: [],
     verificationSummaries: [],
     recentActivity: [],
     evidenceIds: [],
@@ -137,6 +140,7 @@ describe("createVoiceToolkit", () => {
     expect(toolkit.tools().map((tool) => tool.name)).toEqual([
       "wait_for_user",
       "get_workspace",
+      "list_agents",
       "list_coding_profiles",
       "capture_editor_context",
       "submit_task",
@@ -500,7 +504,7 @@ describe("createVoiceToolkit", () => {
     expect(await toolkit.execute("remember_fact", { scope: "global", projectId: "/repo", fact: "prefers tabs" })).toEqual({
       status: "rejected",
       code: "memory_scope_mismatch",
-      explanation: "Global facts require projectId null; project facts require the active repository ID",
+      explanation: "Global facts require projectId null; project facts require a registered repository ID",
     });
     expect(await toolkit.execute("remember_fact", { scope: "project", projectId: "/repo", fact: "prefers tabs" })).toEqual({
       status: "accepted",
@@ -745,6 +749,228 @@ describe("multi-repository dispatch", () => {
       }),
     ).rejects.toThrow("repositories must be unique");
     expect(commands).toHaveLength(0);
+    toolkit.dispose();
+  });
+});
+
+describe("repository-scoped voice tools", () => {
+  test("inspect_workspace targets an explicitly named repository, not the focused one", async () => {
+    const { host, commands } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+    });
+    const toolkit = createVoiceToolkit(host);
+
+    await toolkit.execute("inspect_workspace", {
+      question: "Which handler owns rate limiting?",
+      deliverable: "Name the file and symbol",
+      repositoryId: "/api",
+    });
+    expect(asRecord(commands.at(-1)?.["payload"])["repositoryId"]).toBe("/api");
+
+    // null is an explicit "the focused one", not a missing value.
+    await toolkit.execute("inspect_workspace", {
+      question: "Which handler owns rate limiting?",
+      deliverable: "Name the file and symbol",
+      repositoryId: null,
+    });
+    expect(asRecord(commands.at(-1)?.["payload"])["repositoryId"]).toBe("/repo");
+    toolkit.dispose();
+  });
+
+  test("an unregistered repository is refused before anything is dispatched", async () => {
+    const { host, commands } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+    });
+    const toolkit = createVoiceToolkit(host);
+    // Silently redirecting to the focused repository would run the task
+    // somewhere the user did not ask for.
+    await expect(
+      toolkit.execute("inspect_workspace", {
+        question: "Which handler owns rate limiting?",
+        deliverable: "Name the file and symbol",
+        repositoryId: "/not-registered",
+      }),
+    ).rejects.toThrow("/not-registered is not a registered workspace");
+    expect(commands).toHaveLength(0);
+    toolkit.dispose();
+  });
+
+  test("research deduplication is per repository", async () => {
+    const existing = makeTask({
+      id: "task-research",
+      repositoryId: "/repo",
+      spec: {
+        repositoryId: "/repo",
+        objective: "Research the web for: upcoming fixtures",
+        acceptanceCriteria: ["Return a list"],
+        constraints: [],
+        attachmentIds: [],
+        codingProfileId: "fast",
+      },
+    });
+    const { host, commands } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+      getSnapshot: () => makeSnapshot([existing]),
+    });
+    const toolkit = createVoiceToolkit(host);
+
+    const sameRepo = asRecord(
+      await toolkit.execute("research_web", {
+        query: "upcoming fixtures",
+        deliverable: "Return a list",
+        repositoryId: null,
+      }),
+    );
+    expect(sameRepo["deduplicated"]).toBe(true);
+    expect(commands).toHaveLength(0);
+
+    // The same question for a different repository is a different task.
+    const otherRepo = asRecord(
+      await toolkit.execute("research_web", {
+        query: "upcoming fixtures",
+        deliverable: "Return a list",
+        repositoryId: "/api",
+      }),
+    );
+    expect(otherRepo["deduplicated"]).toBeUndefined();
+    expect(asRecord(commands.at(-1)?.["payload"])["repositoryId"]).toBe("/api");
+    toolkit.dispose();
+  });
+
+  test("capture_editor_context asks the named repository's editor window", async () => {
+    const requested: Array<{ kinds: readonly string[]; repositoryId?: string }> = [];
+    const { host } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+      captureEditorContext: async (kinds, repositoryId) => {
+        requested.push({ kinds, ...(repositoryId === undefined ? {} : { repositoryId }) });
+        return { artifacts: [], errors: [] };
+      },
+    });
+    const toolkit = createVoiceToolkit(host);
+    await toolkit.execute("capture_editor_context", { kinds: ["active_file"], repositoryId: "/api" });
+    expect(requested).toEqual([{ kinds: ["active_file"], repositoryId: "/api" }]);
+
+    // Omitting it stays legal here and means the focused repository.
+    await toolkit.execute("capture_editor_context", { kinds: ["active_file"] });
+    expect(requested.at(-1)).toEqual({ kinds: ["active_file"], repositoryId: "/repo" });
+    toolkit.dispose();
+  });
+
+  test("project memories may name any registered repository", async () => {
+    const remembered: Array<{ projectId: string | null }> = [];
+    const { host } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+      rememberFact: (scope, projectId, fact) => {
+        remembered.push({ projectId });
+        return { id: "memory-1", scope, projectId, fact };
+      },
+    });
+    const toolkit = createVoiceToolkit(host);
+
+    expect(
+      await toolkit.execute("remember_fact", { scope: "project", projectId: "/api", fact: "deploys on Fridays" }),
+    ).toMatchObject({ status: "accepted" });
+    expect(remembered.at(-1)?.projectId).toBe("/api");
+
+    expect(
+      await toolkit.execute("remember_fact", { scope: "project", projectId: "/nope", fact: "x" }),
+    ).toMatchObject({ status: "rejected", code: "memory_scope_mismatch" });
+    toolkit.dispose();
+  });
+});
+
+describe("agent addressing", () => {
+  test("list_agents reports one agent per repository with its task id", async () => {
+    const { host } = makeHost({
+      getAvailableWorkspaces: () => ["/repo", "/api"],
+      getAgents: () => [
+        {
+          laneId: "/repo",
+          repositoryId: "/repo",
+          taskId: "task-1",
+          backend: "claude",
+          state: "running",
+          objective: "Fix the flaky login test",
+          phase: "implementation",
+        },
+        {
+          laneId: "/api",
+          repositoryId: "/api",
+          taskId: "task-2",
+          backend: "codex",
+          state: "awaiting_user",
+          objective: "Bump the logging dependency",
+          phase: "awaiting_user",
+        },
+      ],
+    });
+    const toolkit = createVoiceToolkit(host);
+    const result = asRecord(await toolkit.execute("list_agents", {}));
+
+    expect(result["count"]).toBe(2);
+    // The taskId is the address: every steering tool takes it.
+    expect((result["agents"] as Array<Record<string, unknown>>).map((agent) => agent["taskId"]))
+      .toEqual(["task-1", "task-2"]);
+    expect((result["agents"] as Array<Record<string, unknown>>).map((agent) => agent["repositoryId"]))
+      .toEqual(["/repo", "/api"]);
+    toolkit.dispose();
+  });
+
+  test("a session with no agent callback reports none rather than guessing", async () => {
+    const { host } = makeHost();
+    const toolkit = createVoiceToolkit(host);
+    expect(await toolkit.execute("list_agents", {})).toEqual({ agents: [], count: 0 });
+    toolkit.dispose();
+  });
+
+  test("the instructions require naming the repository when several agents run", () => {
+    const { host } = makeHost();
+    const toolkit = createVoiceToolkit(host);
+    expect(toolkit.instructions()).toContain("say which repository it is");
+    toolkit.dispose();
+  });
+});
+
+describe("publication effects", () => {
+  test("a task publishes nothing unless the specification says so", async () => {
+    const { host, commands } = makeHost();
+    const toolkit = createVoiceToolkit(host);
+    const base = {
+      repositoryId: "/repo",
+      objective: "Add a rate limiter",
+      acceptanceCriteria: ["Requests over the limit are rejected"],
+      constraints: [],
+      attachmentIds: [],
+      codingProfileId: null,
+    };
+
+    await toolkit.execute("submit_task", base);
+    // No effects field at all: the accepted spec authorizes nothing outward.
+    expect(asRecord(commands.at(-1)?.["payload"])["effects"]).toBeUndefined();
+
+    await toolkit.execute("submit_task", {
+      ...base,
+      effects: ["branch", "commit", "push", "pull_request"],
+    });
+    expect(asRecord(commands.at(-1)?.["payload"])["effects"]).toEqual([
+      "branch",
+      "commit",
+      "push",
+      "pull_request",
+    ]);
+
+    await expect(
+      toolkit.execute("submit_task", { ...base, effects: ["deploy"] }),
+    ).rejects.toThrow("effects must be unique values from");
+    toolkit.dispose();
+  });
+
+  test("the instructions state that merging and trunk pushes are refused", () => {
+    const { host } = makeHost();
+    const toolkit = createVoiceToolkit(host);
+    const instructions = toolkit.instructions();
+    expect(instructions).toContain("refuses to merge a pull request");
+    expect(instructions).toContain("edits the working tree, verifies, and stops");
     toolkit.dispose();
   });
 });

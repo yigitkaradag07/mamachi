@@ -31,7 +31,15 @@ const catastrophicCommandPatterns = [
 const destructiveGitPattern = /\bgit\s+(?:reset\s+--hard|clean\b|restore\b|checkout\s+--|switch\b|branch\s+-D\b|rebase\b|commit\b|push\b|tag\s+-d\b)/i;
 const destructiveFilesystemPattern = /(?:^|[;&|]\s*)(?:rm|rmdir|shred|truncate|dd|chmod\s+-R|chown\s+-R)\b|(?:^|[^>])>{1,2}\s*[^&]/i;
 const credentialPattern = /(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|MAMACHI_(?:TOKEN|ENCRYPTION_KEY)|AWS_(?:ACCESS|SECRET)|GITHUB_TOKEN|\.env(?:\b|\/)|\.ssh\/|id_(?:rsa|ed25519)|security\s+find-(?:generic|internet)-password|(?:^|[;&|]\s*)(?:printenv|env|set|export)(?:\s|$))/i;
-const publicationPattern = /\b(?:npm|bun|cargo|gem|pypi|twine)\s+publish\b|\bgh\s+release\s+(?:create|upload)\b|\bgit\s+push\b/i;
+const publicationPattern = /\b(?:npm|bun|cargo|gem|pypi|twine)\s+publish\b|\bgh\s+release\s+(?:create|upload)\b|\bgit\s+push\b|\bgh\s+pr\s+(?:create|edit|ready|reopen)\b/i;
+/// Merging is somebody else's decision. Opening a pull request is reviewable
+/// and reversible; landing it on a shared branch is neither, so it is refused
+/// outright rather than parked behind an approval card.
+const irreversiblePublicationPattern = /\bgh\s+pr\s+merge\b|\bgh\s+repo\s+delete\b/i;
+/// A push whose refspec targets a protected trunk. Feature-branch pushes still
+/// go through the ordinary approval card; this one is never offered.
+const protectedBranchPushPattern =
+  /\bgit\s+push\b[^;&|]*?(?:\s|:)(?:main|master|release|production)(?:\s|$)|\bgit\s+push\s+--force\b|\bgit\s+push\b[^;&|]*\s-f(?:\s|$)/i;
 const deploymentPattern = /\b(?:vercel|netlify|fly|railway|firebase)\s+(?:deploy|up)\b|\bkubectl\s+(?:apply|delete|replace)\b|\bterraform\s+(?:apply|destroy)\b|\baws\s+.*\bdeploy\b/i;
 const purchasePattern = /\b(?:purchase|buy|checkout|place[- ]order|stripe\s+payment|confirmPayment)\b/i;
 const outsideReadPattern = /(?:^|[;&|]\s*)(?:cat|less|more|head|tail|cp|mv)\s+([^;&|]+)/i;
@@ -91,6 +99,24 @@ export function assessToolCall(toolName: string, input: unknown, repository: str
       "reject",
       "credential_access",
       "Mamachi rejected a command that could expose credentials",
+      toolName,
+      input,
+    );
+  }
+  if (irreversiblePublicationPattern.test(command)) {
+    return assessment(
+      "reject",
+      "external_publication",
+      "Mamachi does not merge or delete repositories; do that yourself after reviewing",
+      toolName,
+      input,
+    );
+  }
+  if (protectedBranchPushPattern.test(command)) {
+    return assessment(
+      "reject",
+      "external_publication",
+      "Mamachi refuses to push to a protected branch or force-push; open a pull request from a feature branch instead",
       toolName,
       input,
     );

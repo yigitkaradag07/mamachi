@@ -7,6 +7,9 @@ import SwiftUI
 struct TaskDrawerView: View {
     let workspace: String
     let activeTask: TaskViewState?
+    /// Every task holding a lane. Defaulted, so a single-lane caller and the
+    /// snapshot tests keep the exact layout they had before lanes.
+    var activeTasks: [TaskViewState] = []
     let tasks: [TaskViewState]
     let queue: [String]
     let pendingContexts: [CapturedContextViewState]
@@ -33,6 +36,11 @@ struct TaskDrawerView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if let task = activeTask {
                     activeTaskCard(task)
+                    // Other lanes are real running work; showing only the
+                    // newest one would hide an agent from the user.
+                    ForEach(activeTasks.filter { $0.id != task.id }) { parallel in
+                        activeTaskCard(parallel)
+                    }
                 } else {
                     idleCard
                 }

@@ -12,6 +12,7 @@ function task(objective: string, codingProfileId: string | null = null): TaskRec
   return {
     id,
     repositoryId: "/tmp/project",
+    laneId: "/tmp/project",
     state: "running",
     spec: {
       repositoryId: "/tmp/project",
@@ -37,6 +38,7 @@ function task(objective: string, codingProfileId: string | null = null): TaskRec
 
 const configured: RuntimeSettings = {
   codingBackend: "omp",
+  maxConcurrentAgents: 1,
   primaryModel: "openai-codex/gpt-5.6-sol",
   fastModel: "openai-codex/gpt-5.4-mini",
   thinkingLevel: "medium",

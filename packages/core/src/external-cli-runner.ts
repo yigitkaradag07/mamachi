@@ -231,7 +231,17 @@ function commandFromInput(input: Record<string, unknown>): string {
   return nonEmptyString(input["command"]) ?? nonEmptyString(input["cmd"]) ?? "";
 }
 
-function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
+export type TaskEffect = "commit" | "branch" | "push" | "pull_request";
+
+/// Does the accepted specification authorize this effect?
+///
+/// `spec.effects` is the auditable answer and wins outright. The prose scan
+/// stays only as the pre-`effects` fallback for tasks accepted before the
+/// field existed; it can authorize committing, never publishing.
+export function taskAuthorizesEffect(task: TaskRecord, effect: TaskEffect): boolean {
+  const declared = task.spec.effects;
+  if (declared !== undefined) return declared.includes(effect);
+  if (effect !== "commit") return false;
   if (task.spec.constraints.some((constraint) =>
     /\b(?:do not|don't|must not|never)\s+(?:git\s+)?(?:commit|stage)\b/i.test(constraint)
   )) {
@@ -239,6 +249,13 @@ function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
   }
   return [task.spec.objective, ...task.spec.acceptanceCriteria].some((requirement) =>
     /\b(?:commit|commits|committed|committing|stage|staged|staging)\b/i.test(requirement)
+  );
+}
+
+/// `.git` must be writable for any effect that records history.
+function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
+  return (["commit", "branch", "push", "pull_request"] as const).some((effect) =>
+    taskAuthorizesEffect(task, effect)
   );
 }
 
@@ -272,6 +289,7 @@ function taskPrompt(
       ]
     : [];
   const gitMetadataWriteAllowed = taskAllowsGitMetadataWrite(task);
+  const publishesPullRequest = taskAuthorizesEffect(task, "pull_request");
   return [
     resumed
       ? `Resume task ${task.id} under accepted specification revision ${task.revision}. Re-read affected files before editing.`
@@ -289,9 +307,15 @@ function taskPrompt(
     ...capturedContext,
     "",
     "Work autonomously inside this repository until the task is complete.",
-    gitMetadataWriteAllowed
-      ? "The accepted task explicitly authorizes staging and committing inside this repository. Do not switch branches, publish, deploy, or access credentials."
-      : "Preserve pre-existing user changes. Do not commit, switch branches, publish, deploy, or access credentials.",
+    publishesPullRequest
+      ? [
+          "The accepted task explicitly authorizes a pull request. Work on a new feature branch, commit there, push that branch, and open the pull request with `gh pr create`.",
+          "Never push to main, master, release, or production, never force-push, and never merge the pull request — those are refused and are the user's decision.",
+          "End your summary with the pull request URL.",
+        ].join(" ")
+      : gitMetadataWriteAllowed
+        ? "The accepted task explicitly authorizes staging and committing inside this repository. Do not switch branches, publish, deploy, or access credentials."
+        : "Preserve pre-existing user changes. Do not commit, switch branches, publish, deploy, or access credentials.",
     "Use the agent's repository tools and verify the changed behavior with the smallest authoritative command.",
     "If one missing user decision makes further work unsafe, end with exactly `MAMACHI_NEEDS_INPUT: <one concise question>`.",
     "Otherwise end with a concise evidence-based summary. Do not claim completion before verification succeeds.",

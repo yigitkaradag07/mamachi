@@ -15,7 +15,8 @@ The integrated loop works end to end:
 > OMP / Codex / Claude session → evidence-gated completion → spoken brief and
 > inspectable artifacts
 
-It is local-first and runs one mutating coding job at a time. Conversation,
+It is local-first and runs one mutating coding job per repository, up to a
+configured limit that defaults to one. Conversation,
 status queries, safe steering, and unrelated queued work all remain available
 while coding runs.
 
@@ -24,7 +25,7 @@ while coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 150 Bun + 51 Swift pass; no drift
+bun run check                                      # 176 Bun + 51 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -87,8 +88,13 @@ is exercised manually and is **not** covered by automated tests.
 - Structured tool and turn events normalize into evidence. Completion requires
   persisted successful evidence from the finishing run; any file change requires
   a later successful verification.
-- Explicit commit tasks get repository-local `.git` write access and a
-  commit-authorizing prompt. Non-commit tasks keep the no-commit sandbox.
+- Effects beyond editing are authorized by the accepted specification
+  (`spec.effects`: commit, branch, push, pull_request), not inferred from prose.
+  A task without them edits, verifies, and stops. A pull-request task gets
+  repository-local `.git` write access and a branch-and-PR prompt; the pull
+  request URL becomes its own evidence kind and reaches briefs and the drawer.
+  Merging a pull request, deleting a repository, pushing to a trunk branch, and
+  force-pushing are hard-rejected — not offered as approvals.
 - A resumed turn receives the user's exact answer; the voice bridge rejects any
   coder answer not grounded verbatim in the current user turn.
 - Equivalent in-flight research is deduplicated; substantive coding work is
@@ -119,6 +125,10 @@ is exercised manually and is **not** covered by automated tests.
   bounded reconnect, and inactivity/cancellation watchdogs that replace wedged
   provider sessions automatically. The connection stays open while the
   microphone sleeps.
+- Third selectable engine `grok`: xAI's Voice Agent
+  (`wss://api.x.ai/v1/realtime`, `grok-voice-latest`) served by the same
+  Realtime adapter, authenticated with its own Keychain-stored xAI key. Live
+  provider behavior is **not** verified.
 - Selectable cascaded engine: ElevenLabs Scribe v2 Realtime STT → GPT-5.5 via
   the streaming Responses API (reasoning effort `none`) → ElevenLabs Flash v2.5
   TTS, with chunk-relative character alignment accumulated into an absolute

@@ -36,6 +36,16 @@ export const TaskSpecSchema = {
     codingProfileId: {
       oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
     },
+    // Effects the accepted task authorizes beyond editing the working tree.
+    // Absent or empty means the original contract: edit files, verify, stop.
+    // Not required, for the same replay reason as `groupId`. Authorization
+    // living in the accepted specification is what makes "the task explicitly
+    // asked for this" auditable instead of inferred from prose.
+    effects: {
+      type: "array",
+      items: { enum: ["commit", "branch", "push", "pull_request"] },
+      uniqueItems: true,
+    },
     // Ties sibling tasks dispatched from one request across several
     // repositories. Deliberately NOT required: every task specification
     // already persisted in an event log predates this field, and a required
@@ -242,6 +252,11 @@ export const EventPayloadSchemas = {
     properties: {
       runId: IdSchema,
       revision: { type: "integer", minimum: 1 },
+      // Which execution lane owns this run. Optional on purpose: every
+      // `task.started` already in an event log predates lanes, and a required
+      // field would make `parseDomainEvent` reject those rows on replay. A
+      // missing value means the task's own lane, derived from its repository.
+      laneId: { type: "string", minLength: 1 },
     },
     required: ["runId", "revision"],
   },
@@ -335,6 +350,11 @@ export const EventPayloadSchemas = {
     properties: {
       runId: IdSchema,
       revision: { type: "integer", minimum: 1 },
+      // Which execution lane owns this run. Optional on purpose: every
+      // `task.started` already in an event log predates lanes, and a required
+      // field would make `parseDomainEvent` reject those rows on replay. A
+      // missing value means the task's own lane, derived from its repository.
+      laneId: { type: "string", minLength: 1 },
     },
     required: ["runId", "revision"],
   },
@@ -384,7 +404,7 @@ export const EventPayloadSchemas = {
     properties: {
       artifactId: IdSchema,
       runId: IdSchema,
-      kind: { type: "string", enum: ["tool_result", "file_change", "verification"] },
+      kind: { type: "string", enum: ["tool_result", "file_change", "verification", "pull_request"] },
       summary: { type: "string", minLength: 1 },
       successful: { type: "boolean" },
     },
