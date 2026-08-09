@@ -57,6 +57,8 @@ bun run macos:build
 - `swift test --package-path apps/macos` green if you touched Swift
 - `cd packages/protocol && bun run bindings:check` clean if you touched schemas
 - New behavior has a test that would fail without your change
+- Anything that touches repositories works with several registered workspaces,
+  not only the focused one — the focused workspace is a default, never a boundary
 - If you closed one of the gaps listed in
   [ARCHITECTURE §11](docs/ARCHITECTURE.md#11-design-vs-implementation), delete
   that entry in the same PR
