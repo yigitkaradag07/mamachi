@@ -473,6 +473,27 @@ function applicationProcess(request: ComputerControlRequest): string {
   return `application process "${appleScriptString(application)}"`;
 }
 
+/// Wraps a keyboard statement so it reaches the application the caller named.
+///
+/// Without this the keystroke goes to whatever happens to be frontmost — which,
+/// while the user is talking to Mamachi, is usually Mamachi's own overlay. The
+/// action still exits 0, so it reports success while the target application
+/// never received anything. Omitting `application` keeps the old behavior on
+/// purpose: "press Escape" is a legitimate request against the current window.
+function keyboardScript(request: ComputerControlRequest, statement: string): string {
+  if (!request.application) return `tell application "System Events" to ${statement}`;
+  return [
+    'tell application "System Events"',
+    `set targetProcess to ${applicationProcess(request)}`,
+    "set frontmost of targetProcess to true",
+    // Activation is asynchronous; a keystroke sent in the same breath can beat
+    // the focus change and land on the outgoing application.
+    "delay 0.3",
+    statement,
+    "end tell",
+  ].join("\n");
+}
+
 function keyboardStatement(key: string, modifiers: readonly string[]): string {
   const normalized = key.trim().toLowerCase().replaceAll("-", "_").replaceAll(" ", "_");
   const modifierValues = modifiers.map((modifier) => {
@@ -575,6 +596,13 @@ function inspectUiScript(request: ComputerControlRequest): string {
   ].join("\n");
 }
 
+/// How many accessibility nodes a targeted action may walk before giving up.
+/// `entire contents` of a real application window is thousands of nodes, and
+/// each one costs six Apple Events property reads — unbounded, the script
+/// outlives any timeout and the action looks broken rather than slow.
+/// `inspectUiScript` has always been bounded; this is the same bound.
+const uiElementScanLimit = 400;
+
 function uiElementScript(
   request: ComputerControlRequest,
   operation: "click" | "set",
@@ -592,7 +620,10 @@ function uiElementScript(
     "set frontmost of targetProcess to true",
     "tell targetProcess",
     "set candidates to entire contents of front window",
+    "set scannedCount to 0",
     "repeat with candidate in candidates",
+    "set scannedCount to scannedCount + 1",
+    `if scannedCount is greater than ${uiElementScanLimit} then exit repeat`,
     'set candidateName to ""',
     'set candidateDescription to ""',
     'set candidateTitle to ""',
@@ -624,6 +655,7 @@ function uiElementScript(
     "end repeat",
     "end tell",
     "end tell",
+    `if scannedCount is greater than ${uiElementScanLimit} then error "Scanned the first ${uiElementScanLimit} elements without matching ${appleScriptString(label)}; narrow the search with an application or role"`,
     `error "No visible UI element matched ${appleScriptString(label)}"`,
   ].join("\n");
 }
@@ -844,8 +876,8 @@ export class MacComputerController {
         const text = requiredString(request, "text", 20_000, true);
         return this.#appleScript(
           action,
-          `tell application "System Events" to keystroke "${appleScriptString(text)}"`,
-          "keyboard",
+          keyboardScript(request, `keystroke "${appleScriptString(text)}"`),
+          request.application ?? "keyboard",
         );
       }
       case "key_press": {
@@ -853,8 +885,8 @@ export class MacComputerController {
         const modifiers = request.keys ?? [];
         return this.#appleScript(
           action,
-          `tell application "System Events" to ${keyboardStatement(key, modifiers)}`,
-          "keyboard",
+          keyboardScript(request, keyboardStatement(key, modifiers)),
+          request.application ?? "keyboard",
         );
       }
       case "keyboard_shortcut": {
@@ -869,8 +901,8 @@ export class MacComputerController {
         }
         return this.#appleScript(
           action,
-          `tell application "System Events" to ${keyboardStatement(primary[0]!, modifiers)}`,
-          "keyboard",
+          keyboardScript(request, keyboardStatement(primary[0]!, modifiers)),
+          request.application ?? "keyboard",
         );
       }
       case "pointer_click":

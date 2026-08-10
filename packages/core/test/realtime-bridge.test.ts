@@ -2075,3 +2075,132 @@ test("the Grok engine speaks the Realtime protocol against xAI's endpoint", asyn
     server.stop(true);
   }
 });
+
+test("a typed turn is answered even while the microphone sleeps", async () => {
+  const received: Array<Record<string, unknown>> = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(request, bun) {
+      return bun.upgrade(request) ? undefined : new Response("no", { status: 400 });
+    },
+    websocket: {
+      open(socket) {
+        socket.send(JSON.stringify({ type: "session.created" }));
+      },
+      message(socket, message) {
+        const event = JSON.parse(String(message)) as Record<string, unknown>;
+        received.push(event);
+        if (event["type"] === "session.update") socket.send(JSON.stringify({ type: "session.updated" }));
+      },
+    },
+  });
+
+  const bridge = new RealtimeBridge({
+    apiKey: "typed-turn-key",
+    endpoint: `ws://127.0.0.1:${server.port}/realtime`,
+    getWorkspace: () => "/repo",
+    getSnapshot: () => ({
+      seq: 0,
+      activeTaskId: null,
+      activeTasks: [],
+      queue: [],
+      tasks: [],
+      runs: [],
+      confirmations: [],
+    }),
+    executeCommand: async () => ({ status: "accepted", eventId: Bun.randomUUIDv7() }),
+    emit: () => undefined,
+    emitAudio: () => undefined,
+    // The microphone is asleep: the state a user is in after speaking once.
+    initiallyEngaged: false,
+  });
+
+  try {
+    await bridge.connect();
+    await Bun.sleep(120);
+    received.length = 0;
+
+    bridge.sendText("which applications are open?");
+    await Bun.sleep(120);
+
+    const types = received.map((event) => event["type"]);
+    expect(types).toContain("conversation.item.create");
+    // Without the explicit-turn exemption the item is created and the response
+    // is silently dropped, which reads as the composer being broken.
+    expect(types).toContain("response.create");
+  } finally {
+    await bridge.disconnect();
+    server.stop(true);
+  }
+});
+
+test("an unprompted task announcement still stays quiet while the microphone sleeps", async () => {
+  const received: Array<Record<string, unknown>> = [];
+  const briefs: unknown[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(request, bun) {
+      return bun.upgrade(request) ? undefined : new Response("no", { status: 400 });
+    },
+    websocket: {
+      open(socket) {
+        socket.send(JSON.stringify({ type: "session.created" }));
+      },
+      message(socket, message) {
+        const event = JSON.parse(String(message)) as Record<string, unknown>;
+        received.push(event);
+        if (event["type"] === "session.update") socket.send(JSON.stringify({ type: "session.updated" }));
+      },
+    },
+  });
+
+  const bridge = new RealtimeBridge({
+    apiKey: "announcement-key",
+    endpoint: `ws://127.0.0.1:${server.port}/realtime`,
+    getWorkspace: () => "/repo",
+    getSnapshot: () => ({
+      seq: 0,
+      activeTaskId: null,
+      activeTasks: [],
+      queue: [],
+      tasks: [],
+      runs: [],
+      confirmations: [],
+    }),
+    executeCommand: async () => ({ status: "accepted", eventId: Bun.randomUUIDv7() }),
+    emit: () => undefined,
+    emitAudio: () => undefined,
+    initiallyEngaged: false,
+    onBriefQueued: (brief) => briefs.push(brief),
+  });
+
+  try {
+    await bridge.connect();
+    await Bun.sleep(120);
+    received.length = 0;
+
+    bridge.handleTaskEvents([{
+      version: 1,
+      seq: 1,
+      id: Bun.randomUUIDv7(),
+      at: new Date().toISOString(),
+      type: "task.completed",
+      actor: "controller",
+      projectId: "/repo",
+      taskId: Bun.randomUUIDv7(),
+      runId: Bun.randomUUIDv7(),
+      correlationId: Bun.randomUUIDv7(),
+      causedBy: Bun.randomUUIDv7(),
+      payload: { runId: Bun.randomUUIDv7(), summary: "done", evidenceIds: [] },
+    } as never]);
+    await Bun.sleep(120);
+
+    // The sleeping-microphone contract survives: no unprompted speech, and the
+    // update is not lost — it queues as a brief for re-engagement.
+    expect(received.map((event) => event["type"])).not.toContain("response.create");
+    expect(briefs).toHaveLength(1);
+  } finally {
+    await bridge.disconnect();
+    server.stop(true);
+  }
+});

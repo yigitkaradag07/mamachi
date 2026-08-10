@@ -986,7 +986,14 @@ export class RealtimeBridge implements VoiceBridge {
   }
 
   #requestResponse(preserveUserInput = false): void {
-    if (!this.#engaged && this.#responseMode === "voice") {
+    // A sleeping microphone must not be answered *unprompted* — task
+    // announcements queue as briefs instead. A turn the user typed is not
+    // unprompted: they are sitting there waiting for it. Checking both the
+    // pending and the in-flight explicit input keeps a typed turn alive
+    // through its tool-call continuations, which route back here too.
+    const explicitUserTurn =
+      this.#pendingExplicitUserInput !== null || this.#responseExplicitUserInput !== null;
+    if (!this.#engaged && this.#responseMode === "voice" && !explicitUserTurn) {
       this.#responsePending = false;
       return;
     }
