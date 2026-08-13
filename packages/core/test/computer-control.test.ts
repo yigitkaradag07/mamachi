@@ -272,3 +272,27 @@ test("keyboard actions reach the application the caller named", async () => {
   expect(scripts[2]).not.toContain("set frontmost of targetProcess to true");
   expect(scripts[2]).toContain("System Events");
 });
+
+test("a targeted UI action falls back to a partial label match", async () => {
+  const scripts: string[] = [];
+  const run = async (argv: readonly string[]): Promise<ProcessResult> => {
+    scripts.push(argv[2] ?? "");
+    return { exitCode: 0, stdout: "AXButton (partial match): New Note", stderr: "", timedOut: false };
+  };
+
+  await controlMacComputer(
+    { action: "click_ui_element", application: "Notes", label: "New Note" },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  const script = scripts[0] ?? "";
+  // An exact label is a guess about someone else's interface, and it is wrong
+  // the moment the system runs in another language — macOS in Turkish labels
+  // the same control "Yeni Not". Exact still wins when it exists.
+  expect(script).toContain("set fallbackCandidate to missing value");
+  expect(script).toContain('candidateName contains "New Note"');
+  expect(script).toContain("if fallbackCandidate is not missing value then");
+  const exactIndex = script.indexOf('candidateName is "New Note"');
+  const partialIndex = script.indexOf('candidateName contains "New Note"');
+  expect(exactIndex).toBeGreaterThan(-1);
+  expect(exactIndex).toBeLessThan(partialIndex);
+});

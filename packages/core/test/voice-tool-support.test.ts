@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { EditorContextRequestBroker } from "../src/editor-context-request.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { VoiceBriefStore, type VoiceBrief } from "../src/voice-brief-store.ts";
-import { repositoryLabelForTask } from "../src/voice-bridge.ts";
+import { maxVoiceToolChainRounds, repositoryLabelForTask } from "../src/voice-bridge.ts";
 import type { ControllerSnapshot } from "../src/domain.ts";
 
 const temporaryDirectories: string[] = [];
@@ -154,5 +154,22 @@ describe("brief attribution", () => {
     expect(repositoryLabelForTask(snapshot, "task-1", ["/Users/me/api", "/Users/me/web"])).toBe("api");
     // An unknown task is never attributed to a guess.
     expect(repositoryLabelForTask(snapshot, "task-missing", ["/Users/me/api", "/Users/me/web"])).toBeNull();
+  });
+});
+
+describe("tool chain limit parity", () => {
+  test("both engines read the same runaway brake", async () => {
+    const realtime = await Bun.file("packages/core/src/realtime-bridge.ts").text();
+    const cascade = await Bun.file("packages/core/src/cascade-bridge.ts").text();
+
+    // The realtime bridge capped at 4 while the cascade allowed 24, so the
+    // same request died mid-way on one engine and finished on the other.
+    // Interactive UI work legitimately needs inspect → act → inspect again.
+    expect(maxVoiceToolChainRounds).toBe(24);
+    for (const source of [realtime, cascade]) {
+      expect(source).toContain("maxVoiceToolChainRounds");
+      // A hard-coded round cap anywhere means the two can drift apart again.
+      expect(source).not.toMatch(/>=\s*(4|24)\b\s*\)/);
+    }
   });
 });
